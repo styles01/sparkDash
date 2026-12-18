@@ -455,6 +455,10 @@ export function AppSidebar({
             <TerminalIcon className="h-4 w-4" />
             <span className="rail-item__name">{t("nav.showcase")}</span>
           </a>
+          <a href="/live" className="rail-item" title="LLM live attribution">
+            <ListIcon className="h-4 w-4" />
+            <span className="rail-item__name">Live</span>
+          </a>
           <a href={idToPath(KIOSK_ID)} className="rail-item" title={t("sidebar.kioskTitle")}>
             <ExpandIcon className="h-4 w-4" />
             <span className="rail-item__name">{t("nav.kiosk")}</span>

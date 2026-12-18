@@ -31,6 +31,7 @@ import { OverviewPage } from "./components/OverviewPage/OverviewPage";
 import { ShowcasePage } from "./components/ShowcasePage/ShowcasePage";
 import { ShowcaseView } from "./components/ShowcasePage/ShowcaseView";
 import { KioskPage } from "./components/KioskPage/KioskPage";
+import { LlmLivePage } from "./components/LlmLivePage/LlmLivePage";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { HarnessWizard } from "./components/HarnessWizard";
@@ -830,6 +831,8 @@ function App() {
         <ShowcasePage sparkId={route.showcaseSparkId} />
       ) : route.mode === "kiosk" ? (
         <KioskPage />
+      ) : route.mode === "live" ? (
+        <LlmLivePage />
       ) : (
         <DashboardApp />
       )}
