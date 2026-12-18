@@ -573,7 +573,6 @@ app.use((req, res, next) => {
   res.json = (body) => json(responseI18n(body));
   next();
 });
-||||||| 4057121
 
 // Live LLM traffic pane (/live): request attribution + engine log tail.
 // MUST be synchronous: Express 5 builds its router at registration time, so a

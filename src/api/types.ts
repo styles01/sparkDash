@@ -827,8 +827,6 @@ export interface LlmMetrics {
   /** Allocated KV-cache pool in tokens (vLLM `cache_config_info`, TensorFold shard parts × rows). null when unknown. */
   kvCacheTokens?: number | null;
   /** Free tokens in that pool (vLLM: pool × (1 − usage); TensorFold: summed unheld rows). null when unknown. */
-||||||| 4057121
-  /** Free tokens in that pool (pool × (1 − usage)). null when pool or usage is unknown. */
   /** Real KV-cache pool occupancy in tokens (vLLM: usage gauge x pool). */
   kvUsedTokens?: number | null;
   /** KV-cache pool capacity in tokens (cache_config_info). */
@@ -885,7 +883,6 @@ export interface LlmMetrics {
   /** Prefill / decode request-time p95 from their histograms (seconds). */
   prefillP95Seconds?: number | null;
   decodeP95Seconds?: number | null;
-||||||| 4057121
   /** Structured runtime recipe metadata from the collector. */
   recipeMetadata?: RecipeMetadata | null;
   /** Rich runtime identity/configuration for the current model. */

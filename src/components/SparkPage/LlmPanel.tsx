@@ -21,7 +21,6 @@ import { LlmTokenTotals } from "./LlmTokenTotals";
 import { parseLlmTargetInput } from "../../shared/llmTarget.js";
 import { backendLabel } from "../../shared/llmBackends.js";
 import { formatTokensCompact } from "../../shared/tokenFormat.js";
-||||||| 4057121
 import { TelemetryChart, type ChartSeries } from "../ui/TelemetryChart";
 import { LlmTrendChart } from "./LlmTrendChart";
 import type { BenchKind } from "./BenchSwitcher";
@@ -348,7 +347,6 @@ type SettingsError =
   | { kind: "duplicatePort"; port: number }
   | { kind: "raw"; message: string };
 
-||||||| 4057121
 function arrMean(arr: number[]): number | null {
   const valid = arr.filter((v) => Number.isFinite(v));
   if (valid.length === 0) return null;

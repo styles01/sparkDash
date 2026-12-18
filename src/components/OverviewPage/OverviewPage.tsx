@@ -10,8 +10,6 @@ import { FleetAlertStrip } from "./FleetAlertStrip";
 import { FleetTokenTotals } from "./FleetTokenTotals";
 import { InferenceTrafficCard } from "./InferenceTrafficCard";
 import { FleetKpis, type KpiVisibility } from "./FleetKpis";
-||||||| 4057121
-import { FleetKpis } from "./FleetKpis";
 import { FleetLlmKpis } from "./FleetLlmKpis";
 import { FleetKpis } from "./FleetKpis";
 import { ACTIVITY_ID, ENERGY_ID, TOKENS_ID } from "../../constants";
@@ -371,8 +369,6 @@ export function OverviewPage({
         </div>
         <FleetKpis sparks={sparks} snapshotKey={sparks} show={kpis} />
         {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
-||||||| 4057121
-        <FleetKpis sparks={visibleSparks} snapshotKey={sparks} />
         <FleetKpis sparks={visibleSparks} snapshotKey={sparks} />
         <FleetLlmKpis sparks={sparks} />
         <div className="ov-side">
