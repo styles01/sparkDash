@@ -12,6 +12,7 @@ import { HermesProbe } from "../collectors/HermesProbe.js";
 import { TailscaleProbe } from "../collectors/TailscaleProbe.js";
 import { AtticProbe } from "../collectors/AtticProbe.js";
 import { applyEstateMode } from "./EstateMode.js";
+import { deriveRuntimeRole } from "./RuntimeRole.js";
 import { NasProbe } from "../collectors/NasProbe.js";
 import { llmDaily } from "../collectors/LlmDaily.js";
 import { HealthEvaluator } from "../health/HealthEvaluator.js";
@@ -544,6 +545,28 @@ export class SparkMonitor {
     return typeof model === "string" && model.trim() ? model.trim() : null;
   }
 
+  /**
+   * Runtime-derived display role (Owner law, kanban t_1078da64, 2026-12-18):
+   * a worker-registered spark that IS live-serving its OWN engine — a model
+   * different from its head's, or with no head model at all — is DISPLAYED as
+   * independent ("standalone"), so a stale `role: "worker"` registry entry
+   * can never mask a genuinely independent serving node. Registry config is
+   * never rewritten (display-only, same law as workerDerivedLabel); the
+   * configured role still drives POLICY (polling gates, paired-worker probes).
+   * Null when evidence is missing or contradictory — fail-closed to config.
+   */
+  runtimeRoleOverride() {
+    const llm = Array.isArray(this._metrics?.llm) ? this._metrics.llm : [];
+    const ownLlm = llm.find((e) => e?.available === true) ?? null;
+    let headModelId = null;
+    try {
+      headModelId = this._resolveHeadModelId?.(this.spark.workerHeadId) ?? null;
+    } catch {
+      headModelId = null;
+    }
+    return deriveRuntimeRole(this.spark, { ownLlm, headModelId });
+  }
+
   /** Start or clear the LLM poll timer based on monitoring flag. */
   _restartLlmPollInterval() {
     if (this._llmIntervalId != null) {
@@ -895,6 +918,16 @@ export class SparkMonitor {
         nas: this.spark.kind === "nas" ? this._metrics.nas : null,
       },
     };
+    // Runtime-derived display role: actual serving state beats a stale worker
+    // registry entry (Owner law 2026-12-18). Config keeps POLICY; only the
+    // published display fields change and the derivation is per-snapshot.
+    const roleOverride = this.runtimeRoleOverride();
+    if (roleOverride) {
+      snap.role = roleOverride.role;
+      snap.configuredRole = roleOverride.configuredRole;
+      snap.roleSource = roleOverride.roleSource;
+      snap.runtimeIndependent = true;
+    }
     // Estate role truth published by the estate scripts (sparkDash config
     // estate-mode.json, server-side merge; the prebuilt dist consumes the
     // workerLabel/derived header path unchanged — no UI rebuild).

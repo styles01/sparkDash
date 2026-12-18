@@ -111,6 +111,8 @@
     "roleHead": "head",
     "roleWorker": "worker",
     "roleStandalone": "standalone",
+    "roleIndependent": "independent",
+    "independentSpark": "Independent — actively serving its own LLM engine",
     "clusterHead": "Cluster head Spark",
     "distributedWorkerNamed": "{{label}} · distributed LLM worker",
     "distributedWorker": "Distributed LLM worker",

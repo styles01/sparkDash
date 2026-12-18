@@ -1687,6 +1687,15 @@ export interface SparkSnapshot {
    * takes priority over this in the UI.
    */
   workerDerivedLabel?: string | null;
+  /**
+   * Runtime-derived display role (Owner law 2026-12-18): the server publishes
+   * role "standalone" + this provenance when a worker-registered spark is
+   * live-serving its OWN engine. Display-only — never written to config.
+   */
+  roleSource?: "config" | "runtime-serving" | null;
+  configuredRole?: SparkRole | null;
+  /** True when the displayed role comes from actual serving state, not config. */
+  runtimeIndependent?: boolean;
   /** Optional head Spark id when role is worker */
   workerHeadId?: string | null;
   /**

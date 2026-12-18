@@ -208,7 +208,10 @@ function SparkCardImpl({
   const comfy = spark.comfyMonitoring ? spark.metrics?.comfy : undefined;
   const hermes = spark.hermes;
 
-  const roleText = role === "head" ? t("card.roleHead") : role === "worker" ? t("card.roleWorker") : t("card.roleStandalone");
+  // Owner law 2026-12-18: a worker-registered spark live-serving its OWN
+  // engine is displayed as independent (server derives the role from runtime).
+  const independent = spark.runtimeIndependent === true;
+  const roleText = role === "head" ? t("card.roleHead") : role === "worker" ? t("card.roleWorker") : independent ? t("card.roleIndependent") : t("card.roleStandalone");
   const roleTitle =
     role === "head"
       ? t("card.clusterHead")
@@ -216,9 +219,11 @@ function SparkCardImpl({
         ? spark.workerLabel?.trim()
           ? t("card.distributedWorkerNamed", { label: spark.workerLabel.trim() })
           : t("card.distributedWorker")
-        : spark.llmMonitoring === false
-          ? t("card.standaloneMonitoringOff")
-          : t("card.standaloneSpark");
+        : independent
+          ? t("card.independentSpark")
+          : spark.llmMonitoring === false
+            ? t("card.standaloneMonitoringOff")
+            : t("card.standaloneSpark");
 
   async function onWake() {
     setWaking(true);

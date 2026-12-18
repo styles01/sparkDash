@@ -77,6 +77,8 @@
   "header.standalone": "Standalone",
   "header.headHelp": "Cluster head — local LLM API",
   "header.workerHelp": "Distributed LLM worker — no local model; LLM card is hidden",
+  "header.independent": "independent",
+  "header.independentHelp": "Independent — actively serving its own LLM engine",
   "header.offHelp": "Standalone — LLM monitoring off",
   "header.standaloneHelp": "Standalone — local LLM API",
   "header.online": "Online",

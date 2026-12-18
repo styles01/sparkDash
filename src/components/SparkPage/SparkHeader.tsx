@@ -38,15 +38,20 @@ export function SparkHeader({ spark, onEdit, onNavigate }: SparkHeaderProps) {
   const online = spark.online;
   const hermes = spark.hermes;
   const role = resolveSparkRole(spark);
-  const roleText = role === "head" ? t("header.head") : role === "worker" ? t("header.worker") : t("header.standalone");
+  // Owner law 2026-12-18: a worker-registered spark live-serving its OWN
+  // engine is displayed as independent (server derives the role from runtime).
+  const independent = spark.runtimeIndependent === true;
+  const roleText = role === "head" ? t("header.head") : role === "worker" ? t("header.worker") : independent ? t("header.independent") : t("header.standalone");
   const roleTitle =
     role === "head"
       ? t("header.headHelp")
       : role === "worker"
         ? t("header.workerHelp")
-        : spark.llmMonitoring === false
-          ? t("header.offHelp")
-          : t("header.standaloneHelp");
+        : independent
+          ? t("header.independentHelp")
+          : spark.llmMonitoring === false
+            ? t("header.offHelp")
+            : t("header.standaloneHelp");
   // Manual override first, then derived head-model mirror.
   const workerLabel =
     role === "worker" ? spark.workerLabel?.trim() || spark.workerDerivedLabel?.trim() || null : null;

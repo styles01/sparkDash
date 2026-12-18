@@ -77,6 +77,8 @@
   "header.standalone": "独立节点",
   "header.headHelp": "集群主节点 — 本地 LLM API",
   "header.workerHelp": "分布式 LLM 工作节点 — 无本地模型；隐藏 LLM 卡片",
+  "header.independent": "独立（自主服务）",
+  "header.independentHelp": "独立节点 — 正在本地自主提供 LLM 服务",
   "header.offHelp": "独立节点 — LLM 监控已关闭",
   "header.standaloneHelp": "独立节点 — 本地 LLM API",
   "header.online": "在线",

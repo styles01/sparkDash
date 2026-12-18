@@ -111,6 +111,8 @@
     "roleHead": "主节点",
     "roleWorker": "工作节点",
     "roleStandalone": "独立",
+    "roleIndependent": "独立（自主服务）",
+    "independentSpark": "独立节点 — 正在本地自主提供 LLM 服务",
     "clusterHead": "集群主 Spark",
     "distributedWorkerNamed": "{{label}} · 分布式 LLM 工作节点",
     "distributedWorker": "分布式 LLM 工作节点",
