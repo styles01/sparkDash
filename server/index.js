@@ -2808,14 +2808,22 @@ process.on("uncaughtException", (err) => {
 
 // ─── WebSocket ──────────────────────────────────────────
 const wss = new WebSocketServer({
-  server,
-  path: "/ws",
+  // noServer + explicit routing (estate law, 11/13): a server-attached ws
+  // aborts any path it does not own with HTTP 400, which killed the llm-log
+  // tap's /ws/llm upgrades after the 2.91 upstream adoption. /ws is claimed
+  // by the router below; /ws/llm by its own router in server/llmLogTap.js.
+  noServer: true,
   // The dashboard only ever receives; clients send nothing meaningful.
   maxPayload: 64 * 1024,
   verifyClient: ({ req }, done) => done(authorizeUpgrade(req)),
 });
 wss.on("error", (err) => {
   console.error("[ws] server error:", err?.message);
+});
+server.on("upgrade", (req, socket, head) => {
+  const pathname = (req.url || "").split("?")[0];
+  if (pathname !== "/ws") return; // not ours: /ws/llm is llmLogTap's router
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
 });
 wss.on("connection", (ws) => {
   console.log("[ws] client connected");
