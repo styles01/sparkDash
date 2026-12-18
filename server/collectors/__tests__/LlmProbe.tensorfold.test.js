@@ -195,8 +195,15 @@ test("_applyTensorFoldHealth: prefill rate is measured over the observed prefill
   probe._applyTensorFoldHealth(h(1000, 0), 2);
   // 1000 tokens ÷ the 2 s the prefill was actually observed running = 500 tok/s.
   assert.ok(probe.prefillTps > 450 && probe.prefillTps < 550, `got ${probe.prefillTps}`);
-  assert.equal(probe.requestsRunning, 1);
-  assert.equal(probe.slotsActive, 1);
+  // [streams-preferred law, adopt decision 2026-12-17] Once a streams table is
+  // present the scheduler lane counts own the slot tile: the legacy
+  // requests_running gauge must NOT count when the streams block reads 0
+  // occupied lanes. Upstream 2.91's "prefer occupied streams over the legacy
+  // fallback" law wins; the estate's requests_running-first counting is
+  // retired. Trial receipt: /home/jaita/trial-v2.91-work/suite-C.log (merged
+  // suite run of 2026-12-17, this assertion failed against the merged reader).
+  assert.equal(probe.requestsRunning, 0);
+  assert.equal(probe.slotsActive, 0);
 });
 
 test("_applyTensorFoldHealth: prefix-cache hits do not inflate prefill tok/s (real totals from a CUDA unit)", () => {
