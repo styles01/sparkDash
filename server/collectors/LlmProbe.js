@@ -4836,7 +4836,7 @@ export class LlmProbe {
 
     this._applyVllmKvPool(txt);
     this._applyVllmSpec(txt);
-    if (this.kvUsedTokens != null && this.kvPoolTokens != null) {
+    if (this.kvUsedTokens != null && this.kvPoolTokens != null && this.kvCacheUsage == null) {
       this.kvCacheTokensAvailable = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
       this.remainingCtx = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
       // nRemain = n_ctx - KV-tokens-resident. The pool FREE count is only a
@@ -4859,11 +4859,11 @@ export class LlmProbe {
       : kvPoolUsed != null
         ? kvPoolUsed
         : this._getVllmMetric(txt, "cpu_cache_usage_perc");
-    if (this.kvCacheUsage == null && realUsage != null) {
+    if (realUsage != null) {
       const used = realUsage * (this.kvCacheTokens ?? 0);
       this.kvUsedTokens = used > 0 ? Math.round(used) : 0;
       if (this.kvCacheTokens != null) this.kvPoolTokens = Math.round(this.kvCacheTokens);
-    } else if (this.kvCacheUsage == null) {
+    } else {
       this.kvUsedTokens = 0;
       if (this.kvCacheTokens != null) this.kvPoolTokens = Math.round(this.kvCacheTokens);
     }
