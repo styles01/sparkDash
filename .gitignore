@@ -51,6 +51,10 @@ HANDOFF.md
 HANDOFF-HERMES.md
 handoff.md
 test/
+*.bak
+*.bak.*
+dist_backup/
+config/sparks.json.bak
 config/events.json
 config/occupancy-helpers.json
 config/llm-launchers.json

@@ -4,6 +4,7 @@ import "dotenv/config";
 import { registerAtticInstallRoute } from "./attic/install.js";
 import express from "express";
 import { createServer } from "http";
+import { mountLlmLog } from "./llmLogTap.js";
 import { WebSocketServer } from "ws";
 import fs from "fs";
 import path from "path";
@@ -562,6 +563,8 @@ const alertsRuntime = createAlertsRuntime({
 const app = express();
 const server = createServer(app);
 
+
+
 app.use(express.json());
 // Shallow compatibility metadata for top-level JSON responses only. Nested
 // result/archive/diagnostic objects are intentionally never traversed.
@@ -570,6 +573,12 @@ app.use((req, res, next) => {
   res.json = (body) => json(responseI18n(body));
   next();
 });
+||||||| 4057121
+
+// Live LLM traffic pane (/live): request attribution + engine log tail.
+// MUST be synchronous: Express 5 builds its router at registration time, so a
+// route added from a dynamic-import callback never reaches the live router.
+mountLlmLog(app, { server });
 // Registered ahead of the auth middleware: a remote browser holding no token
 // (or a stale one) must still be able to learn that it needs one.
 app.get("/api/auth/status", createHostGuardMiddleware(), (req, res) => {
@@ -2751,6 +2760,17 @@ app.get("/metrics", (_req, res) => {
   // header exactly as the exposition format spells it.
   res.setHeader("Content-Type", PROMETHEUS_CONTENT_TYPE);
   res.end(renderPrometheusMetrics(entries) + powerMeters.renderPrometheus());
+});
+
+// ─── WebSocket upgrade guard ──────────────────────────────
+// An HTTP Upgrade request must never reach the Express stack. The SPA wildcard
+// would answer it with index.html, and Node then writes "400 Bad Request" into a
+// socket that is already a WebSocket. The client reads those bytes as frame data,
+// sees RSV1 set, and closes with 1006 -- the "Live telemetry is disconnected"
+// banner. ws handles the upgrade itself; express must keep its hands off.
+app.use((req, res, next) => {
+  if ((req.headers.upgrade || "").toLowerCase() === "websocket") return;
+  next();
 });
 
 // ─── Static files (built frontend) ───────────────────────

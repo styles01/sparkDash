@@ -2,6 +2,13 @@ import { useTranslation } from "react-i18next";
 import type { SparkSnapshot } from "../../api/types";
 import { resolveSparkRole } from "../../api/sparkRole";
 import { backendLabel } from "../../shared/llmBackends.js";
+// styles01: live model identity chip (recipe modelName/quant)
+function liveModelOf(spark: Parameters<typeof SparkHeader>[0]["spark"]): string | null {
+  const primary = spark.metrics.llm.find((llm) => llm.available) ?? spark.metrics.llm[0];
+  const liveModel = primary?.recipeInfo?.modelName ?? primary?.modelId ?? null;
+  const liveQuant = primary?.recipeInfo?.quantization ?? null;
+  return liveModel ? `${liveModel}${liveQuant ? ` \u00b7 ${liveQuant}` : ""}` : null;
+}
 import { Tag } from "../ui/Tag";
 import { OVERVIEW_ID } from "../../constants";
 import { SparkActions } from "./SparkActions";
@@ -51,6 +58,14 @@ export function SparkHeader({ spark, onEdit, onNavigate }: SparkHeaderProps) {
     hardware.totalMemoryGB != null ? `${Math.round(hardware.totalMemoryGB)} GB` : null,
   ].filter(Boolean);
 
+  // Model identity from whichever LLM backend is live on this Spark.
+  const primaryLlm = spark.metrics.llm.find((llm) => llm.available) ?? spark.metrics.llm[0];
+  const liveModel = primaryLlm?.recipeInfo?.modelName ?? primaryLlm?.modelId ?? null;
+  const liveQuant = primaryLlm?.recipeInfo?.quantization ?? null;
+  const liveModelLabel = liveModel
+    ? `${liveModel}${liveQuant ? ` · ${liveQuant}` : ""}`
+    : null;
+
   return (
     <header className={`sp-header ${online ? "" : "is-offline"}`}>
       <div className="sp-header__id">
@@ -73,6 +88,11 @@ export function SparkHeader({ spark, onEdit, onNavigate }: SparkHeaderProps) {
             <Tag className="tag--role" tone="acc" title={roleTitle}>
               {roleText}
             </Tag>
+            {liveModelOf(spark) && (
+              <Tag tone="good" className="sp-tag-clip" title="Live checkpoint (recipe) or served model id">
+                Model: {liveModelOf(spark)}
+              </Tag>
+            )}
             {workerLabel && (
               <Tag tone="acc" title={workerLabel} className="sp-tag-clip">
                 {workerLabel}
@@ -85,6 +105,7 @@ export function SparkHeader({ spark, onEdit, onNavigate }: SparkHeaderProps) {
                 {spark.offlineReason}
               </Tag>
             )}
+
             {online && spark.uptime != null && (
               <Tag title={t("header.uptime", { time: formatUptime(spark.uptime) })}>{t("header.up", { time: formatUptime(spark.uptime) })}</Tag>
             )}
