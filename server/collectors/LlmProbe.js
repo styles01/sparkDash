@@ -6442,6 +6442,9 @@ export class LlmProbe {
       kvUsedTokens: this.kvUsedTokens ?? null,
       kvPoolTokens: this.kvPoolTokens ?? null,
       remainingCtx: this.remainingCtx ?? null,
+      // Estate parity (upstream never sets nRemain): the nCtx-derived
+      // tokens-remaining the prebuilt UI bundle reads.
+      nRemain: this.nRemain ?? null,
       activeContext: this.activeContext ?? null,
       cacheHitRatio: this.cacheHitRatio ?? null,
       prefillCached: this.prefillCached ?? null,
