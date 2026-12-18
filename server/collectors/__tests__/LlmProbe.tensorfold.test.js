@@ -107,32 +107,24 @@ test("_applyTensorFoldHealth: 0.5.0 health maps cached_tokens_total", () => {
   assert.equal(probe.totalPromptTokens, 1000);
 });
 
-test("_applyTensorFoldHealth: prefill tok/s uses prefill time, not the poll window", () => {
+test("_applyTensorFoldHealth: prefill rate is measured over the observed prefill window", () => {
   const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
-  const base = {
-    ok: true,
-    busy: true,
-    backend: "tensorfold",
-    prompt_tokens_total: 0,
-    completion_tokens_total: 0,
-    prefill_seconds_total: 0,
-    requests_running: 0,
-  };
-  probe._applyTensorFoldHealth(base, 2);
-  probe._applyTensorFoldHealth(
-    {
-      ...base,
-      prompt_tokens_total: 1000,
-      completion_tokens_total: 10,
-      prefill_seconds_total: 0.25,
-      requests_running: 2,
-    },
-    2
-  );
-  assert.equal(probe.prefillTps, 4000);
-  assert.equal(probe.generationTps, 5);
-  assert.equal(probe.requestsRunning, 2);
-  assert.equal(probe.slotsActive, 2);
+  // A prefill IS running (streams.prefilling = 1) — that is what opens the measurement window.
+  const h = (prompt, prefilling) => ({
+    ok: true, busy: true, backend: "tensorfold",
+    prompt_tokens_total: prompt, completion_tokens_total: 0,
+    prefill_seconds_total: 0, requests_running: 1,
+    streams: { prefilling, decoding: 0, max: 4 },
+  });
+  const t0 = Date.now();
+  probe._applyTensorFoldHealth(h(0, 1), 2);           // prefill starts
+  // Simulate 2 s of prefill elapsing, then completion: 1000 prompt tokens land at once.
+  probe._tensorfoldFill.startedAt = t0 - 2000;
+  probe._applyTensorFoldHealth(h(1000, 0), 2);
+  // 1000 tokens ÷ the 2 s the prefill was actually observed running = 500 tok/s.
+  assert.ok(probe.prefillTps > 450 && probe.prefillTps < 550, `got ${probe.prefillTps}`);
+  assert.equal(probe.requestsRunning, 1);
+  assert.equal(probe.slotsActive, 1);
 });
 
 test("_applyTensorFoldHealth: MLX health sizes the slot tile; null health is safe", () => {
@@ -288,22 +280,33 @@ test("probe: tensorfold snapshot carries kvCacheUsage and null pool sizes", asyn
   assert.equal(snap.weightsGb, null);
 });
 
-test("_applyTensorFoldHealth: prefillActive follows streams.prefilling and the last finished rate is held", () => {
+test("_applyTensorFoldHealth: prefillActive follows streams.prefilling; the last rate is held, never latched", () => {
   const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
-  const h = (prompt, sec, prefilling) => ({
+  const h = (prompt, prefilling, decoding = 0) => ({
     prompt_tokens_total: prompt,
     completion_tokens_total: 10,
-    prefill_seconds_total: sec,
-    streams: { prefilling, decoding: 0, max: 8 },
+    prefill_seconds_total: 0,
+    streams: { prefilling, decoding, max: 8 },
   });
-  probe._applyTensorFoldHealth(h(1000, 10, 0), 2); // seeds
-  probe._applyTensorFoldHealth(h(3000, 12, 0), 2); // 2000 tokens in 2 s
-  assert.equal(probe.prefillTps, 1000);
+  // One completed prefill establishes a real rate: 2000 tokens over a 2 s observed window.
+  probe._applyTensorFoldHealth(h(1000, 1), 2);
+  probe._tensorfoldFill.startedAt = Date.now() - 2000;
+  probe._applyTensorFoldHealth(h(3000, 0), 2);
+  assert.ok(probe.prefillTps > 900 && probe.prefillTps < 1100, `got ${probe.prefillTps}`);
   assert.equal(probe.prefillActive, false);
-  probe._applyTensorFoldHealth(h(3000, 12, 1), 2); // a new long prefill: totals do not move
+  // A new long prefill: totals do not move, but the rate is held (not flashed to 0) and the
+  // flag tells the UI a prefill is in progress.
+  probe._applyTensorFoldHealth(h(3000, 1), 2);
   assert.equal(probe.prefillActive, true);
-  assert.equal(probe.prefillTps, 1000); // held, not 0
+  assert.ok(probe.prefillTps > 0, "held, not 0");
+  // A stale measurement must not be resurrected as-is: with no other basis the estimate falls
+  // back to the engine's lifetime mean prompt, never to the old 1000 tok/s figure.
   probe._tensorfoldLastPrefill.at -= 60_000;
-  probe._applyTensorFoldHealth(h(3000, 12, 1), 2);
+  probe._applyTensorFoldHealth(h(3000, 1), 2);
+  assert.notEqual(probe.prefillTps, 1000, "a stale rate must never be revived verbatim");
+  // Idle with no prefill → 0.
+  probe._tensorfoldFill = null;
+  probe._tensorfoldLastPrefill.at -= 60_000;
+  probe._applyTensorFoldHealth(h(3000, 0), 2);
   assert.equal(probe.prefillTps, 0);
 });

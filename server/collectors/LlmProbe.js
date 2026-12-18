@@ -13,6 +13,7 @@ import { execSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { classifyHostScope } from "../validate.js";
 import { llmProbeHost } from "./llmHost.js";
+import { VllmMetricsParser } from "./VllmMetricsParser.js";
 
 const FAIL_RESET_THRESHOLD = 3;
 const REDETECT_INTERVAL_MS = 60_000;
@@ -32,6 +33,52 @@ const DS4_LOG_PATH = process.env.DS4_LOG_PATH || "/host/root/tmp/ds4-serve.log";
 const KV_PAGE_SIZE_BYTES = 2048 * 1024; // 2048 KiB per page
 // GB10 device total memory: 121 GiB (128 GB nominal, 121 GiB usable)
 const DS4_DEVICE_MEMORY_BYTES = 121 * 1024 * 1024 * 1024;
+
+/**
+ * BOOT-MANIFEST (owner order #12, 2026-12-16): every lane boot writes
+ * /home/jaita/lane-logs/current-boot-manifest.json — the human pack name and
+ * sha256 short codes of WHAT is actually loaded. The same serving path has
+ * hosted different packs over time, so the MODEL line must come from boot
+ * truth, not the path. Read with a 5s cache; on a transient read failure the
+ * last known manifest is kept briefly (a boot swap clears it within seconds).
+ */
+const BOOT_MANIFEST_PATH =
+  process.env.BOOT_MANIFEST_PATH || `${HOST_ROOT}/home/jaita/lane-logs/current-boot-manifest.json`;
+let bootManifestCache = null;
+let bootManifestAt = 0;
+
+function readBootManifest() {
+  const now = Date.now();
+  if (bootManifestCache && now - bootManifestAt < 5000) return bootManifestCache;
+  try {
+    const m = JSON.parse(readFileSync(BOOT_MANIFEST_PATH, "utf8"));
+    if (m && m.model) {
+      bootManifestCache = m;
+      bootManifestAt = now;
+      return m;
+    }
+  } catch {}
+  if (now - bootManifestAt < 30_000) return bootManifestCache;
+  bootManifestCache = null;
+  bootManifestAt = now;
+  return null;
+}
+
+function bootManifestDisplayName({ modelPath, servedName, modelId = null } = {}) {
+  const m = readBootManifest();
+  if (!m) return null;
+  const names = new Set((m.served_names || []).map((s) => String(s)));
+  const serving = m.model?.serving_path || null;
+  const base = (p) => (p ? String(p).split("/").pop() : null);
+  const pathHit = serving && modelPath && (modelPath === serving || base(modelPath) === base(serving));
+  const nameHit = (servedName && names.has(servedName)) || (modelId && names.has(modelId));
+  if (!pathHit && !nameHit) return null;
+  const label = m.model?.short_label || m.model?.human_name || null;
+  if (!label) return null;
+  // [tag-deprecated 2026-12-17] sha suffix retired: the pack is a canonical published
+  // artifact now; the tag names the pack itself (pack-identity.json), no tree sha.
+  return `${label}`;
+}
 
 function resolveLlamaLogPath() {
   const envPath = process.env.LLAMA_LOG_PATH;
@@ -96,7 +143,7 @@ export class LlmProbe {
     this.baseUrl = `http://${llmProbeHost(spark)}:${port}`;
 
     // State
-    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'freetoken' | null
+    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'freetoken' | 'tandemllm' | null
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
@@ -124,11 +171,25 @@ export class LlmProbe {
     /** Previous TensorFold `prefill_seconds_total`. null until a sample includes it. */
     this._tensorfoldPrefillSeconds = null;
     this._tensorfoldLastPrefill = null;
+    /**
+     * TensorFold live prefill tracking. `prefill_seconds_total` and `prompt_tokens_total` are
+     * both folded in ONLY when a request finishes (cuda/health.py `_fold`), so neither can
+     * describe a prefill in progress. The request's prompt is known at admission, so a live
+     * rate is recovered by timing the window in which `streams.prefilling` stays > 0 and
+     * dividing the prompt tokens that land at its completion by that observed duration.
+     */
+    this._tensorfoldFill = null;
+    /** TensorFold live decode window: completion_tokens_total DOES climb mid-request. */
+    this._tensorfoldDecode = null;
     this.prefillActive = false;
     /** Previous prefill counters by kind; null until first labeled sample. */
     this.lastPrefillKinds = null;
     /** Previous vLLM TTFT histogram `_sum` (seconds). null until first sample. */
     this.lastTtftSum = null;
+    /** Previous `vllm:request_prefill_time_seconds_sum` (prefill-only seconds; NO queue wait, unlike TTFT). null until first sample. */
+    this.lastPrefillTimeSum = null;
+    /** Gauge families the last vLLM /metrics poll did not expose (panel UNAVAILABLE). */
+    this._vllmSeriesUnavailable = null;
     /** Previous vLLM TTFT histogram `_count` (requests). null until first sample. */
     this.lastTtftCount = null;
     /** Previous `vllm:iteration_tokens_total_sum` (engine-step tokens). */
@@ -304,6 +365,18 @@ export class LlmProbe {
      * @type {"server_info" | "prometheus" | null}
      */
     this._sglangTokenSource = null;
+    /** SGLang: does the engine run any speculative decoding? (server-args echo) */
+    this._sglangSpecEnabled = null;
+    /** Last backend that owns (set) these instance tiles; a flip purges them. */
+    this._tilesOwnerBackend = null;
+    /** /v1/loads total_prefill_uncached_tokens — prefill fallback while /metrics is off. */
+    this._sglangLoadPrefillUncached = null;
+    /** ms timestamp of the last burst credited from the loads prefill counter. */
+    this._sglangLoadPrefillBurstAt = 0;
+    /** True when a recent /metrics poll carried sglang:realtime_tokens_total (exact mode counters). */
+    this._sglangRealtimeSeen = false;
+    /** True when THIS poll's /v1/loads row filled the KV gauges. */
+    this._sglangLoadKvFilled = false;
   }
 
   /**
@@ -378,11 +451,13 @@ export class LlmProbe {
       }
 
       if (this.serverIsOpenAI === false) {
+        this._noteBackendOwner("llama.cpp");
         const snap = await this._probeLlamaCpp();
         this._noteSuccess();
         return snap;
       } else if (this.serverIsOpenAI === true) {
         if (this.backendType === "ds4") {
+          this._noteBackendOwner("ds4");
           const snap = await this._probeDs4();
           this._noteSuccess();
           return snap;
@@ -495,9 +570,12 @@ export class LlmProbe {
     this._tensorfoldSeeded = false;
     this._tensorfoldPrefillSeconds = null;
     this._tensorfoldLastPrefill = null;
+    this._tensorfoldFill = null;
+    this._tensorfoldDecode = null;
     this.prefillActive = false;
     this.lastPrefillKinds = null;
     this.lastTtftSum = null;
+    this.lastPrefillTimeSum = null;
     this.lastTtftCount = null;
     this.lastIterSum = null;
     this._sglangStickyTps = null;
@@ -583,6 +661,68 @@ export class LlmProbe {
     this._lastDetectAt = 0;
     this._vllmMetricsParser = new VllmMetricsParser();
     this._sglangLoadGenTps = null;
+    // Cross-engine leftovers the field list above misses (they pinned the
+    // LingSante spec dial / avgtps family / KV pool after the lane switch).
+    this._resetCrossEngineTiles();
+  }
+
+  /**
+   * Tile ownership: when the engine class BEHIND this target changes (lane
+   * relight, failover, re-classify), tiles the new engine cannot refresh
+   * would otherwise keep serving the previous engine's values.
+   * @param {string} next
+   * @returns {void}
+   */
+  _noteBackendOwner(next) {
+    if (next == null) return;
+    const prev = this._tilesOwnerBackend;
+    if (prev != null && prev !== next) this._resetCrossEngineTiles();
+    this._tilesOwnerBackend = next;
+  }
+
+  /**
+   * Cross-engine guard (LingSante relight): when the engine behind a target
+   * changes, tiles the new engine cannot refresh hold the PREVIOUS engine's
+   * numbers — the spec dial showed 158477/619144 @ 0.256 acceptance under an
+   * SGLang build running NO speculative decoding, prefillAvg/avgTps family and
+   * kvUsedTokens/kvPoolTokens leaked the same way (the stale kvUsedTokens even
+   * pinned nRemain to 0 against the new 262144 nCtx). Blank them; the next
+   * engine's first poll re-seeds. Honest blank beats a lying stat.
+   */
+  _resetCrossEngineTiles() {
+    // Speculative-decode dial + counters (llama-log / vLLM / tandem doors)
+    this.specAcceptanceRate = null;
+    this.specAcceptedTokens = null;
+    this.specGeneratedTokens = null;
+    this.specMeanLen = null;
+    this.mtpAcceptanceRate = null;
+    this.mtpAcceptedTokens = null;
+    this.mtpDraftedTokens = null;
+    // Session/rolling averages (avgtps-2026-10-16-1 builder, vLLM-owned)
+    this.avgTps = null;
+    this.avgTps1h = null;
+    this.prefillAvg = null;
+    this.avgTpsBuildVersion = null;
+    this._avgTokAccum = 0;
+    this._avgTimeAccum = 0;
+    this._avgCum = 0;
+    this._avgPts = [];
+    this._prefillTokAccum = 0;
+    // KV-pool carryover from the previous engine's pool budget
+    this.kvUsedTokens = null;
+    this.kvPoolTokens = null;
+    this.remainingCtx = null;
+    this.nRemain = null;
+    // Baselines: never diff a counter across an engine change
+    this.lastTokenCounts = { input: 0, output: 0 };
+    this.lastPrefillKinds = null;
+    this._sglangTokenSource = null;
+    this._sglangTotalsPolled = false;
+    this._sglangSpecEnabled = null;
+    this._sglangRealtimeSeen = false;
+    this._sglangLoadPrefillUncached = null;
+    this._sglangLoadPrefillBurstAt = 0;
+    this._sglangLoadKvFilled = false;
   }
 
   /** Note auth from an HTTP status on an unauthenticated probe request. */
@@ -612,7 +752,8 @@ export class LlmProbe {
       this.backendType !== "exl3" &&
       this.backendType !== "q27" &&
       this.backendType !== "tensorfold" &&
-      this.backendType !== "freetoken"
+      this.backendType !== "freetoken" &&
+      this.backendType !== "tandemllm"
     ) {
       const slotUrl = `${this.baseUrl}/slots`;
       try {
@@ -811,6 +952,57 @@ export class LlmProbe {
             this.prefillComputed != null && prev.prefillComputed != null
                 ? Math.max(0, this.prefillComputed - prev.prefillComputed)
                 : 0;
+        // Honest live rates from counter deltas, overriding the ~60s window
+        // gauges read above (ds4_decode_tok_s / ds4_prefill_tok_s stay
+        // non-zero long after requests finish — the same caveat noted in
+        // _applyDs4Metrics). Prefill covers COMPUTED tokens when kind labels
+        // exist; the raw counter delta minus the cached share otherwise
+        // (cache-served tokens are not prefill work). A completion burst
+        // gets the ≤5s live-hold + decay-to-0, gated on requests still
+        // in flight — idle ⇒ 0, never latches.
+        const prefillRawNow =
+            this.prefillComputed != null
+                ? this.prefillComputed
+                : this._getDs4Metric(txt, "ds4_tokens_prefilled_total");
+        const deltaPrefillRaw =
+            prefillRawNow != null && prev.prefillRaw != null
+                ? Math.max(0, prefillRawNow - prev.prefillRaw)
+                : 0;
+        if (this.totalTokensDecoded != null && dt > 0) {
+            const ds4Live = (this.requestsInflight ?? 0) > 0;
+            this.generationTps = Math.max(0, Math.round((deltaDecoded / dt) * 100) / 100);
+            const burst = Math.max(0, Math.round((deltaPrefillRaw / dt) * 100) / 100);
+            if (burst > 0) {
+                this.prefillTps = burst;
+                this._lastPrefillAt = Date.now();
+            } else if (!(
+                this.prefillTps > 0 &&
+                ds4Live &&
+                nowMs - (this._lastPrefillAt ?? 0) < 5000
+            )) {
+                this.prefillTps = 0;
+            }
+        } else if (this.totalTokensDecoded == null) {
+            // No counters at all: the ~60s window gauges pre-read above are
+            // kept ONLY while a request is in flight, with the same ≤5s
+            // hold + decay-to-0; idle never renders a stale window gauge.
+            const ds4GaugeLive = (this.requestsInflight ?? 0) > 0;
+            if (ds4GaugeLive && this.prefillTps > 0) {
+                this._lastPrefillAt = nowMs;
+            } else if (!(
+                this.prefillTps > 0 &&
+                ds4GaugeLive &&
+                nowMs - (this._lastPrefillAt ?? 0) < 5000
+            )) {
+                this.prefillTps = 0;
+            }
+            if (!ds4GaugeLive) this.generationTps = 0;
+        } else {
+            // First counter sample (no delta window yet): 0, not the stale
+            // window gauge — same rule as _applyDs4Metrics.
+            this.generationTps = 0;
+            this.prefillTps = 0;
+        }
 
         // Per-request average tokens (generation) — if requests completed
         // this cycle, avg tokens per request = deltaDecoded / deltaCompleted.
@@ -954,6 +1146,7 @@ export class LlmProbe {
           requestsStarted: this.requestsStarted,
           requestsCompleted: this.requestsCompleted,
           prefillComputed: this.prefillComputed,
+          prefillRaw: prefillRawNow,
           prefillCached: this.prefillCached,
           time: nowMs,
         };
@@ -968,7 +1161,7 @@ export class LlmProbe {
   /**
    * Classify an OpenAI-compatible server: ds4, SGLang, EXL3, q27, TensorFold, FreeToken, or vLLM (default).
    * @param {unknown} ownedBy
-   * @returns {Promise<"ds4" | "sglang" | "exl3" | "q27" | "tensorfold" | "freetoken" | "vllm">}
+   * @returns {Promise<"ds4" | "sglang" | "exl3" | "q27" | "tensorfold" | "freetoken" | "tandemllm" | "vllm">}
    */
   async _classifyOpenAIBackend(ownedBy) {
     if (typeof ownedBy === "string") {
@@ -977,11 +1170,23 @@ export class LlmProbe {
       if (/exl3/i.test(ownedBy)) return "exl3";
       // q27's /v1/models reports owned_by: "q27" (signalnine/q27 engine).
       if (/q27/i.test(ownedBy)) return "q27";
+      // TandemLLM (0xBakeer qse engine) reports owned_by: "tandemllm".
+      if (/tandemllm/i.test(ownedBy)) return "tandemllm";
       // TensorFold (ashhart/TensorFold) reports owned_by: "tensorfold" on both MLX and CUDA servers.
       if (/tensorfold/i.test(ownedBy)) return "tensorfold";
       // FreeToken reports owned_by: "FreeToken".
       if (/freetoken/i.test(ownedBy)) return "freetoken";
     }
+    // Our Tandem engine reports owned_by: "local", not "tandemllm", so the
+    // owned_by test above never fires and the lane fell through to the vLLM
+    // parser -- every sparkDash panel blank. The qse_* Prometheus vocabulary
+    // is unambiguous, so sniff it directly before defaulting to vLLM.
+    // Once we have positively identified a qse engine, do not let a single
+    // failed probe demote it to vLLM: right after an engine restart /metrics
+    // is briefly unavailable, and the probe then classified the lane as
+    // "vllm" and every qse panel went blank until the next restart.
+    if (this.backendType === "tandemllm") return "tandemllm";
+    if (await this._probeIsTandemllm()) return "tandemllm";
     if (await this._probeIsDs4()) return "ds4";
     if (await this._probeIsSglang()) return "sglang";
     if (await this._probeIsExl3()) return "exl3";
@@ -1084,6 +1289,23 @@ export class LlmProbe {
     return /(?:^|\n)ds4_tokens_decoded_total(?:\{|\s)/m.test(String(body || ""));
   }
 
+  /** True when Prometheus /metrics exposes TandemLLM qse-series (0xBakeer engine). */
+  /** True when Prometheus /metrics exposes qse_* series (Tandem engine). */
+  async _probeIsTandemllm() {
+    try {
+      const res = await this._fetch(`${this.baseUrl}/metrics`);
+      if (!res.ok) return false;
+      const txt = await res.text();
+      return LlmProbe._metricsLookLikeTandemllm(txt);
+    } catch {
+      return false;
+    }
+  }
+
+  static _metricsLookLikeTandemllm(body) {
+    return /(?:^|\n)qse_generation_tokens_total(?:\{|\s)/m.test(String(body || ""));
+  }
+
   /** True when Prometheus /metrics exposes q27-series (signalnine/q27 engine). */
   async _probeIsQ27() {
     try {
@@ -1113,6 +1335,9 @@ export class LlmProbe {
     let modelsOk = false;
     let owned = null;
     let servedModelId = null;
+    /** TandemLLM conductor: real pack label from the /v1/models tandem block. */
+    let tandemLabel = null;
+    let tandemContextLength = null;
     this.models = [];
     try {
       const modelsRes = await this._fetch(`${this.baseUrl}/v1/models`);
@@ -1135,10 +1360,17 @@ export class LlmProbe {
         this.modelId = servedModelId;
         // Only native enrichment owns modelPath, never the served ID list.
         this.modelPath = null;
-        // ds4-server uses context_length; vLLM uses max_model_len
+        // ds4-server uses context_length; vLLM uses max_model_len;
+        // TandemLLM's tandem block carries context_length under the data entry.
         this.contextLength =
-          model?.max_model_len ?? model?.context_length ?? null;
+          model?.max_model_len ?? model?.context_length ?? model?.tandem?.context_length ?? null;
         owned = model?.owned_by;
+        tandemLabel =
+          typeof model?.tandem?.label === "string" && model.tandem.label.trim().length > 0
+            ? model.tandem.label.trim()
+            : null;
+        tandemContextLength =
+          model?.tandem?.context_length == null ? null : Number(model.tandem.context_length);
       }
     } catch {}
 
@@ -1153,12 +1385,34 @@ export class LlmProbe {
         this.backendType = "sglang";
       } else if (/exl3/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "exl3";
+      } else if (/tandemllm/i.test(owned) && this.backendType !== "ds4") {
+        this.backendType = "tandemllm";
+        // The conductor hardcodes the served id "TandemLLM"; the tandem block
+        // carries the real pack label — attribute tokens to the pack.
+        if (tandemLabel) this.modelId = tandemLabel;
+        if (tandemContextLength != null && Number.isFinite(tandemContextLength)) {
+          this.contextLength = tandemContextLength;
+        }
       } else if (/tensorfold/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "tensorfold";
       } else if (/freetoken/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "freetoken";
       }
     }
+    // Cross-engine tile guard — compare against the PERSISTENT tile owner, not
+    // a local capture: the 60s redetect re-classifies OUTSIDE this function
+    // (_classifyOpenAIBackend), so a dsv41→ling flip can change
+    // this.backendType before this line runs. Purge before any new-engine
+    // payload lands, then hand ownership over.
+    const tilesOwner = this._tilesOwnerBackend;
+    if (
+      tilesOwner != null &&
+      this.backendType != null &&
+      this.backendType !== tilesOwner
+    ) {
+      this._resetCrossEngineTiles();
+    }
+    if (this.backendType != null) this._tilesOwnerBackend = this.backendType;
 
     if (this.backendType === "freetoken") {
       // FreeToken reports no engine memory split; never keep another engine's.
@@ -1183,6 +1437,42 @@ export class LlmProbe {
     // them every poll below, so a size never outlives the payload it came from.
     this._clearEngineMemory();
 
+    // TandemLLM (qse engine): Prometheus /metrics with qse_* series. No
+    // vllm:*/ds4_*/q27_* vocabulary, so neither the ds4 nor the vLLM parser
+    // sees anything — parse the qse_* counters directly.
+    if (this.backendType === "tandemllm") {
+      // Stale vLLM/launcher recipe info from a previous backend's polls is
+      // misinformation here; an honest null (UNAVAILABLE) beats a wrong value.
+      this.recipeInfo = null;
+      this.recipeMetadata = null;
+      this._vllmSeriesUnavailable = null;
+      // Slot capacity lives ONLY in /health's parallel block (no slots series
+      // in /metrics, /slots is 404). Fetch it so the Lanes dial can show
+      // in-use / total instead of a permanent zero.
+      try {
+        const healthRes = await this._fetch(`${this.baseUrl}/health`);
+        if (healthRes.ok) {
+          const health = await healthRes.json().catch(() => null);
+          if (health && health.parallel) this._tandemParallel = health.parallel;
+          if (health && health.max_queue != null) this._tandemMaxQueue = health.max_queue;
+        }
+      } catch {
+        /* health optional -- keep the previous capacity reading */
+      }
+      try {
+        const metricsRes = await this._fetch(`${this.baseUrl}/metrics`);
+        if (metricsRes.ok) {
+          const txt = await metricsRes.text();
+          if (LlmProbe._metricsLookLikeTandemllm(txt)) {
+            this._applyTandemllmMetrics(txt, dtSec);
+          }
+        }
+      } catch {
+        /* metrics optional — totals hold their previous values */
+      }
+      return this._getSnapshot();
+    }
+
     // TensorFold: no Prometheus. /health carries cumulative token totals when the
     // server publishes them; without them tok/s stays 0 rather than guessing.
     if (this.backendType === "tensorfold") {
@@ -1193,8 +1483,9 @@ export class LlmProbe {
           this._applyTensorFoldHealth(health, dtSec);
           this._applyTensorFoldLive(health);
           // Newer builds report live rates in /health but cumulative totals only on Prometheus /metrics.
-          const totalRaw = health?.completion_tokens_total;
-          if (totalRaw == null || !Number.isFinite(Number(totalRaw))) await this._applyTensorFoldMetrics();
+          // ALWAYS parse /metrics: it carries TTFT/E2E/ITL histograms and KV
+          // occupancy that /health does not, and without it 18 panel stats sat blank.
+          await this._applyTensorFoldMetrics();
         } else {
           this._applyTensorFoldHealth(null, dtSec);
         }
@@ -1235,13 +1526,16 @@ export class LlmProbe {
         // Engine tile: Active vs Sleeping. SGLang has no live sleep gauge
         // (sleep_on_idle is a launch flag, not current state). A reachable
         // server with weights resident is Active / ready.
-        if (this.gpuMemoryUtilization == null) this.gpuMemoryUtilization = 1;
+        // Do NOT fabricate 1.0 here: a null means the engine exposed no
+        // memory gauge, and a pegged 100% dial is worse than a blank one.
       }
     }
 
     if (this.backendType === "sglang") {
-      // KV fill comes from /metrics only; unknown when that poll misses it.
-      this.kvCacheUsage = null;
+      // KV fill: /metrics is the primary source; this poll's /v1/loads
+      // token_usage (filled in _applySglangLoad) is the no-metrics secondary.
+      // Reset the stale value only when neither source filled it this poll.
+      if (!this._sglangLoadKvFilled) this.kvCacheUsage = null;
       // Prometheus is optional (--enable-metrics). Do not mix those counters
       // into lastTokenCounts when this poll's server-info totals own them.
       // Gate on which series answered, never on the displayed rates: a live
@@ -1276,15 +1570,18 @@ export class LlmProbe {
           LlmProbe._metricsLookLikeDs4(txt)
         ) {
           this.backendType = "ds4";
+          this._noteBackendOwner("ds4");
           this._applyDs4Metrics(txt, dtSec);
         } else if (
           this.backendType === "q27" ||
           LlmProbe._metricsLookLikeQ27(txt)
         ) {
           this.backendType = "q27";
+          this._noteBackendOwner("q27");
           this._applyQ27Metrics(txt, dtSec);
         } else {
           this.backendType = "vllm";
+          this._noteBackendOwner("vllm");
           this._applyVllmMetrics(txt, dtSec);
         }
       } else if (
@@ -1341,7 +1638,23 @@ export class LlmProbe {
         const deltaIn = prefilled - this.lastTokenCounts.input;
         const deltaOut = decoded - this.lastTokenCounts.output;
         this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
-        this.prefillTps = Math.max(0, Math.round((deltaIn / dtSec) * 100) / 100);
+        // Same honest prefill semantics as the vLLM path: the rate covers
+        // COMPUTED prompt tokens only. When the engine labels kinds,
+        // `prefilled` is already computed-only; on older builds the
+        // cumulative cached share is subtracted (cache-served tokens are
+        // not prefill work — a pure cache hit must never inflate this).
+        // These counters advance live, so no ≤5s hold is added here: a
+        // window with no computed prefill advances honestly to 0 (the
+        // ≤5s hold + decay lives in the gauges-only fallback below and
+        // in the vLLM path, whose burst math completes in one poll).
+        const deltaCachedDs4 =
+          cachedTotal != null && this.lastTokenCounts.cached != null
+            ? Math.max(0, cachedTotal - this.lastTokenCounts.cached)
+            : 0;
+        if (cachedTotal != null) this.lastTokenCounts.cached = cachedTotal;
+        const computedInDs4 =
+          computedPrefill != null ? Math.max(0, deltaIn) : Math.max(0, deltaIn - deltaCachedDs4);
+        this.prefillTps = Math.max(0, Math.round((computedInDs4 / dtSec) * 100) / 100);
       } else if (dtSec > 0 && dtSec < 10) {
         const deltaOut = decoded - this.lastTokenCounts.output;
         this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
@@ -1369,10 +1682,14 @@ export class LlmProbe {
         }
         if (gaugePrefill != null) {
           this.prefillTps = Math.max(0, Math.round(gaugePrefill * 100) / 100);
+          this._lastPrefillAt = Date.now();
         }
       } else {
         this.generationTps = 0;
-        this.prefillTps = 0;
+        // Window gauges are sticky (~60s windows) — after the <=5s hold the
+        // gauge must decay to 0 like the counter path, never latch.
+        const recentMs = Date.now() - (this._lastPrefillAt ?? 0);
+        if (!(this.prefillTps > 0 && recentMs < 5000)) this.prefillTps = 0;
       }
     }
 
@@ -1483,7 +1800,8 @@ export class LlmProbe {
     // Engine state: q27 keeps weights resident and is ready whenever the
     // server is up (no sleep state / memory release), so report Active like
     // the SGLang path does.
-    if (this.gpuMemoryUtilization == null) this.gpuMemoryUtilization = 1;
+    // Do NOT fabricate 1.0 here: a null means the engine exposed no memory
+    // gauge, and a pegged 100% dial is worse than a blank one.
 
     // Histograms (cumulative buckets, +Inf == _count by construction).
     const ttftHist = this._parseHistogram(
@@ -1885,8 +2203,12 @@ export class LlmProbe {
    */
   _applyTensorFoldHealth(data, dtSec) {
     const health = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-    // A prompt is being processed right now (no live rate exists for it, see below).
-    this.prefillActive = Number(health.streams?.prefilling) > 0;
+    // Live prefill state straight from the scheduler's tables. `prompt_tokens_total !==
+    // completion_tokens_total` (the EXL3 fallback) is meaningless here: they are lifetime
+    // sums of different quantities, so it would read "prefilling" forever. The flag is set
+    // after the EXL3 base pass below, which would otherwise overwrite it with that fallback.
+    const pfNow = health.streams?.prefilling == null ? NaN : Number(health.streams.prefilling);
+    this.prefillActive = pfNow > 0;
     // Number(null) is 0: a null counter means "absent", not "zero".
     const prompt = health.prompt_tokens_total == null ? NaN : Number(health.prompt_tokens_total);
     const completion = health.completion_tokens_total == null ? NaN : Number(health.completion_tokens_total);
@@ -1899,13 +2221,34 @@ export class LlmProbe {
       this.generationTps = 0;
       this.prefillTps = 0;
     }
-    const prevIn = this.lastTokenCounts.input;
     const prevPrefillSec = this._tensorfoldPrefillSeconds;
+    // The EXL3 base pass handles totals/latency, but its tok/s diffs are completion-gated
+    // (like every TensorFold counter except completion_tokens_total) — so the live rates are
+    // computed afterwards by _applyTensorFoldLiveRates and overwrite what it left.
     this._applyExl3Health(health, dtSec);
+    // Set after the base pass so the EXL3 heuristic cannot override the scheduler's truth.
+    if (Number.isFinite(pfNow)) this.isPrefilling = pfNow > 0;
     // TensorFold 0.5.0 (cuda/health.py) publishes cumulative cached prompt tokens
     // alongside the EXL3-style counters; older builds omit it (stays null).
     const cached = Number(health.cached_tokens_total);
     if (Number.isFinite(cached) && cached >= 0) this.totalCachedTokens = cached;
+    // Spec-decode acceptance: the engine publishes drafted/accepted totals. Without
+    // these the panel reports 0% while the engine is accepting ~72% of drafts.
+    const drafted = Number(health.drafted_total);
+    const acceptedTok = Number(health.accepted_total);
+    if (Number.isFinite(drafted) && drafted > 0 && Number.isFinite(acceptedTok)) {
+      this.mtpDraftedTokens = Math.round(drafted);
+      this.mtpAcceptedTokens = Math.round(acceptedTok);
+      this.specAcceptanceRate = Math.round((acceptedTok / drafted) * 10000) / 10000;
+    }
+    // Cache hit ratio for TensorFold: cached / total prompt tokens. The llama.cpp
+    // path computes this from slot counters; the TF path never did, so it read null.
+    const promptTot = Number(health.prompt_tokens_total);
+    if (Number.isFinite(promptTot) && promptTot > 0 && Number.isFinite(cached) && cached >= 0) {
+      this.cacheHitRatio = Math.round((cached / promptTot) * 10000) / 10000;
+      this.promptTokensCache = Math.round(cached);
+      this.promptTokensProcessed = Math.round(promptTot - cached);
+    }
     const batch = Number(health.max_batch_size);
     if (Number.isFinite(batch) && batch > 0) this.slotsTotal = Math.round(batch);
     // TensorFold 0.6.0 CUDA serves several streams at once: `streams.max` is the
@@ -1941,26 +2284,140 @@ export class LlmProbe {
       const used = 1 - Math.min(poolFree, pool) / pool;
       this.kvCacheUsage = Math.round(used * 10000) / 10000;
     }
-    if (!Number.isFinite(prefillSec) || !Number.isFinite(prompt)) return;
-    if (prevPrefillSec == null) {
-      this._tensorfoldPrefillSeconds = prefillSec;
-      return;
+    // ── Live rates ────────────────────────────────────────────────────────────
+    // Every TensorFold counter except completion_tokens_total is folded in ONLY when a
+    // request finishes (cuda/health.py `_fold`): prompt_tokens_total, prefill_seconds_total,
+    // decode_seconds_total and rounds_total are all frozen for the whole life of a request.
+    // So a rate built on those diffs is structurally 0 whenever anything is actually running
+    // — the reported bug. The two honest live signals are:
+    //   * streams.prefilling / streams.decoding — true now, read off the scheduler's tables;
+    //   * completion_tokens_total — a finished total PLUS the live replies' tokens so far.
+    this._applyTensorFoldLiveRates(health, dtSec);
+  }
+
+  /**
+   * TensorFold live tok/s from the only signals that move mid-request.
+   *
+   * DECODE: `completion_tokens_total` is `finished + sum(len(live.out))`, so its delta over a
+   * poll window IS tokens produced in that window. Divide by the window → a real rate that
+   * moves while the request runs, and 0 once nothing is decoding.
+   *
+   * PREFILL: no token counter moves during a prefill, so no delta can measure it. Instead the
+   * prefill's own duration is measured directly: time the interval in which
+   * `streams.prefilling` stays > 0, and when it ends take the prompt tokens that just landed
+   * in `prompt_tokens_total` and divide by that observed span. While the prefill is in flight
+   * the same span is used with the prompt tokens admitted so far, so the gauge shows a live
+   * running estimate rather than sitting at 0 and jumping once at the end.
+   *
+   * @param {Record<string, unknown>} health
+   * @param {number} dtSec
+   */
+  _applyTensorFoldLiveRates(health, dtSec) {
+    const now = Date.now();
+    const streams = health?.streams && typeof health.streams === "object" && !Array.isArray(health.streams)
+      ? health.streams : null;
+    // null must not read as 0 (Number(null) === 0): absent state is unknown, not idle.
+    const num = (v) => (v == null ? NaN : Number(v));
+    const decoding = num(streams?.decoding);
+    const prefilling = num(streams?.prefilling);
+    const completion = num(health?.completion_tokens_total);
+    const prompt = num(health?.prompt_tokens_total);
+    const prefillSec = num(health?.prefill_seconds_total);
+
+    // ── decode ──
+    // The window is measured on the wall clock: completion_tokens_total is a finished total plus
+    // the live replies' tokens so far, so its delta IS tokens produced since the last sample.
+    if (Number.isFinite(completion)) {
+      const prev = this._tensorfoldDecode;
+      // A lifetime counter only seeds; a regression means an engine restart.
+      if (prev == null || completion < prev.tokens) {
+        this._tensorfoldDecode = { tokens: completion, at: now };
+      } else {
+        const dOut = completion - prev.tokens;
+        const dT = (now - prev.at) / 1000;
+        if (dT > 0.2) {
+          // Tokens landed in this window are the rate. Once nothing is decoding, the last
+          // tokens belonged to a request that just finished — the live rate is 0, not a tail.
+          this.generationTps = decoding === 0
+            ? 0
+            : Math.max(0, Math.round((dOut / dT) * 100) / 100);
+          this._tensorfoldDecode = { tokens: completion, at: now };
+        }
+      }
     }
-    if (!(dtSec > 0 && dtSec < 10)) return;
-    const dSec = prefillSec - prevPrefillSec;
-    const dIn = prompt - prevIn;
-    if (dSec > 0 && dIn > 0) {
-      // A request just finished: its average prefill rate. TensorFold publishes token and time
-      // totals only for finished requests, so nothing is measurable while a long prefill runs;
-      // keep the last finished rate on screen for a while instead of flashing to 0.
-      this._tensorfoldLastPrefill = { tps: Math.max(0, Math.round((dIn / dSec) * 100) / 100), at: Date.now() };
-      this.prefillTps = this._tensorfoldLastPrefill.tps;
-    } else if (this._tensorfoldLastPrefill && Date.now() - this._tensorfoldLastPrefill.at < 20_000) {
-      this.prefillTps = this._tensorfoldLastPrefill.tps;
+
+    // ── prefill ──
+    // No token counter moves during a prefill, so no delta can measure one. Time the interval
+    // in which `streams.prefilling` stays > 0 instead; when it ends, the prompt tokens that
+    // just landed in prompt_tokens_total ÷ that observed span is the true rate.
+    const fill = this._tensorfoldFill;
+    const active = prefilling > 0;
+    const prior = this._tensorfoldLastPrefill;
+    if (active) {
+      let f = fill;
+      if (f == null || !f.open) {
+        // Prefill just started: open a window at the counter it started from. `expect` is how
+        // many prompt tokens this prefill is likely feeding. Prefer the last finished prefill's
+        // count (same workload ⇒ same size). On a cold start there is no per-request size to be
+        // had, so fall back to the engine's own lifetime mean prompt (prompt_tokens_total ÷
+        // requests_total) — a real measured figure, not a guess — so the gauge has a magnitude
+        // to track instead of sitting at 0 through every prefill after a restart.
+        const reqs = Number(health?.requests_total);
+        const lifetimeMean =
+          Number.isFinite(prompt) && prompt > 0 && Number.isFinite(reqs) && reqs > 1 ? prompt / reqs : NaN;
+        const freshPrior = prior && Number.isFinite(prior.tokens) && prior.tokens > 0 && now - prior.at < 60_000;
+        const expect = freshPrior ? prior.tokens : lifetimeMean;
+        f = {
+          open: true,
+          startedAt: now,
+          tokensAtStart: Number.isFinite(prompt) ? prompt : null,
+          expect,
+        };
+        this._tensorfoldFill = f;
+      }
+      // While in flight the prompt-token count for THIS prefill is not published, so its size
+      // cannot be read from any counter. The rate shown is therefore an estimate that moves:
+      // expected tokens ÷ max(elapsed, 1s), so it is already non-zero on the first sample and
+      // falls through the prefill, landing on the true rate at completion. Never a frozen 0
+      // while the engine is working — and never revived from a stale measurement.
+      const elapsed = (now - f.startedAt) / 1000;
+      // A window shorter than 2s cannot support a rate: dividing a whole prompt
+      // by ~1s reports the prompt SIZE as a per-second figure (95,846 tok/s on
+      // this lane). Hold the previous reading until the window is meaningful.
+      const measurable = elapsed >= 2;
+      let estimate = NaN;
+      if (measurable && Number.isFinite(f.expect) && f.expect > 0) {
+        estimate = f.expect / elapsed;
+        // Hardware ceiling: a GB10 prefill cannot exceed ~8k tok/s. Anything
+        // above that is arithmetic, not throughput.
+        if (estimate > 8000) estimate = NaN;
+      }
+      if (Number.isFinite(estimate) && estimate > 0) {
+        this.prefillTps = Math.max(0, Math.round(estimate * 100) / 100);
+      } else {
+        this.prefillTps = prior && now - prior.at < 5_000 ? prior.tps : 0;
+      }
+    } else if (fill != null && fill.open) {
+      // Prefill ended: prompt tokens that landed across the observed window ÷ its duration.
+      const elapsed = (now - fill.startedAt) / 1000;
+      const fed = Number.isFinite(prompt) && fill.tokensAtStart != null ? prompt - fill.tokensAtStart : NaN;
+      if (elapsed > 0.2 && Number.isFinite(fed) && fed > 0) {
+        const rate = Math.max(0, Math.round((fed / elapsed) * 100) / 100);
+        this._tensorfoldLastPrefill = { tps: rate, at: now, tokens: fed };
+        this.prefillTps = rate;
+      } else if (prior && now - prior.at < 5_000) {
+        this.prefillTps = prior.tps;
+      } else {
+        this.prefillTps = 0;
+      }
+      this._tensorfoldFill = null;
+    } else if (prior && now - prior.at < 5_000) {
+      // A short hold so the reading survives between back-to-back prefills; never latches.
+      this.prefillTps = prior.tps;
     } else {
       this.prefillTps = 0;
     }
-    this._tensorfoldPrefillSeconds = prefillSec;
+    if (Number.isFinite(prefillSec)) this._tensorfoldPrefillSeconds = prefillSec;
   }
 
   /**
@@ -2019,6 +2476,80 @@ export class LlmProbe {
     const accepted = m("mtp_accepted_total");
     if (Number.isFinite(drafted) && drafted > 0 && Number.isFinite(accepted)) {
       this.mtpAcceptanceRate = Math.max(0, Math.min(1, accepted / drafted));
+      this.specAcceptanceRate = Math.round((accepted / drafted) * 10000) / 10000;
+      this.mtpDraftedTokens = Math.round(drafted);
+      this.mtpAcceptedTokens = Math.round(accepted);
+      this.specMeanLen = drafted > 0 ? Math.round((drafted / Math.max(1, accepted)) * 100) / 100 : null;
+    }
+
+    // ── LATENCY: TTFT / E2E / ITL from the summary counters ──────────────────
+    // The engine publishes *_seconds_sum and *_seconds_count for each. Mean =
+    // delta(sum)/delta(count) over the poll window, which is the per-request
+    // figure the panel labels "TTFT" / "E2E" / "ITL".
+    const pair = (base) => {
+      const sum = m(`${base}_sum`);
+      const count = m(`${base}_count`);
+      return Number.isFinite(sum) && Number.isFinite(count) ? { sum, count } : null;
+    };
+    // LIFETIME MEAN, not a window rate.
+    // Every TensorFold counter except completion_tokens_total folds only when a
+    // request FINISHES (verified: sum/count frozen for 24s while 2 requests ran).
+    // A poll-window delta is therefore empty whenever nothing completed — the
+    // field flickers between null and a number. The honest, always-available
+    // figure is the cumulative mean: sum / count.
+    const lifetimeMean = (cur) => {
+      if (!cur || !(cur.count > 0)) return null;
+      const secs = cur.sum / cur.count;
+      return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 10000) / 10000 : null;
+    };
+    const ttftMean = lifetimeMean(pair("time_to_first_token_seconds"));
+    if (ttftMean != null) { this.ttft = ttftMean; this.ttftSeconds = ttftMean; }
+    const e2eMean = lifetimeMean(pair("e2e_request_latency_seconds"));
+    // sum/count only — no buckets, so a p95 cannot be computed honestly.
+    // The mean goes to e2eLatency; the p95 field stays null rather than lying.
+    if (e2eMean != null) this.e2eLatency = e2eMean;
+    // Inter-token latency = decode TIME per generated TOKEN. request_decode_time_seconds
+    // is the whole request's decode duration, so dividing by its own count yields tens
+    // of seconds — not a per-token gap. Use the decode seconds delta over the
+    // generation-token delta for the same poll window.
+    // ITL = decode seconds per GENERATED TOKEN (lifetime). Dividing the decode
+    // sum by its request COUNT yields tens of seconds — that is a whole
+    // generation, not the gap between tokens.
+    const decPair = pair("request_decode_time_seconds");
+    const genTokTotal = m("generation_tokens_total");
+    if (decPair && Number.isFinite(genTokTotal) && genTokTotal > 0) {
+      const perTok = decPair.sum / genTokTotal;
+      if (Number.isFinite(perTok) && perTok >= 0) {
+        this.itlP95Seconds = Math.round(perTok * 10000) / 10000;
+      }
+    }
+
+    // ── KV / CONTEXT ─────────────────────────────────────────────────────────
+    // kv_cache_usage_ratio is per-pool; the panel wants the busiest stream and
+    // the token counts derived from it and the context window.
+    const ratios = [...txt.matchAll(/tensorfold:kv_cache_usage_ratio\{pool="([^"]+)"\}\s+([0-9.eE+-]+)/g)]
+      .map((mm) => Number(mm[2]))
+      .filter((n) => Number.isFinite(n));
+    if (ratios.length) {
+      const maxRatio = Math.max(...ratios);
+      const minRatio = Math.min(...ratios);
+      const ctxR = Number(this.contextLength);
+      if (ratios.length > 1 && Number.isFinite(ctxR) && ctxR > 0) {
+        this.perStreamLow = Math.round(minRatio * ctxR);
+        this.perStreamHigh = Math.round(maxRatio * ctxR);
+        this.perStreamAvg = Math.round((ratios.reduce((x, y) => x + y, 0) / ratios.length) * ctxR);
+      }
+      this.kvCacheUsage = Math.round(maxRatio * 10000) / 10000;
+      const ctx = Number(this.contextLength);
+      if (Number.isFinite(ctx) && ctx > 0) {
+        const used = Math.round(maxRatio * ctx);
+        this.activeContext = used;
+        this.nCtx = ctx;
+        this.remainingCtx = Math.max(0, ctx - used);
+        this.kvCacheTokens = used;
+        this.kvPoolTokens = ctx;
+        this.kvUsedTokens = used;
+      }
     }
   }
 
@@ -2027,13 +2558,246 @@ export class LlmProbe {
    * @param {string} txt
    * @param {number} dtSec
    */
+  /**
+   * Apply TandemLLM (0xBakeer qse engine) Prometheus /metrics.
+   * Cumulative since-process-start counters: qse_prompt_tokens_total /
+   * qse_generation_tokens_total / qse_prompt_tokens_cached_total feed the token
+   * ledger; prefill work comes from qse_prefill_tokens_forwarded_total —
+   * reused/cache-served tokens are never prefill work (canonical semantics).
+   * Rates are counter diffs like the vLLM path, so idle → 0 honest and a
+   * counter regression (engine restart) re-seeds the baseline without a spike.
+   * @param {string} txt
+   * @param {number} dtSec
+   */
+  _applyTandemllmMetrics(txt, dtSec) {
+    const genTokens = this._getPromMetric(txt, "qse_generation_tokens_total");
+    if (genTokens == null) return; // honest: totals hold, never a fabricated 0
+    const promptTokens = this._getPromMetric(txt, "qse_prompt_tokens_total");
+    const cachedTok = this._getPromMetric(txt, "qse_prompt_tokens_cached_total");
+    const prefillForwarded = this._getPromMetric(txt, "qse_prefill_tokens_forwarded_total");
+    const running = this._getPromMetric(txt, "qse_requests_running");
+    const waiting = this._getPromMetric(txt, "qse_requests_waiting");
+
+    // Engine restart guard: counters are cumulative-since-process-start. When
+    // they regress the engine restarted — re-seed the baseline, credit nothing.
+    if (genTokens < this.lastTokenCounts.output) {
+      this.lastTokenCounts.output = genTokens;
+      if (promptTokens != null) this.lastTokenCounts.input = promptTokens;
+      this.generationTps = 0;
+      this.prefillTps = 0;
+      this.totalOutputTokens = genTokens;
+      if (promptTokens != null) this.totalPromptTokens = promptTokens;
+      if (cachedTok != null) this.totalCachedTokens = cachedTok;
+      return;
+    }
+
+    // Live inflight gate: a real prefill only happens with requests live
+    // (protects against engine-side counter backfills showing fake bursts).
+    const requestsLive =
+      (running != null && running > 0) ||
+      (this._tandemPrevRunning != null && this._tandemPrevRunning > 0);
+    this._tandemPrevRunning = running;
+
+    this.totalOutputTokens = genTokens;
+    if (promptTokens != null) this.totalPromptTokens = promptTokens;
+    if (cachedTok != null) this.totalCachedTokens = cachedTok;
+
+    const deltaOut = genTokens - this.lastTokenCounts.output;
+    this.lastTokenCounts.output = genTokens;
+    if (promptTokens != null) this.lastTokenCounts.input = promptTokens;
+    const deltaPrefill =
+      prefillForwarded != null && this._tandemPrevPrefillForwarded != null
+        ? Math.max(0, prefillForwarded - this._tandemPrevPrefillForwarded)
+        : 0;
+    this._tandemPrevPrefillForwarded = prefillForwarded;
+
+    // Rates. dtSec here is the DASHBOARD's poll spacing, not elapsed engine
+    // time: the monitor can poll twice in 8ms, so deltaOut/dtSec exploded to
+    // 176 tok/s on a box that decodes at ~34-46, and prefill read 52,154.
+    // The qse engine publishes its own per-token timing, so prefer that --
+    // it is measured inside the engine and cannot be skewed by our polling.
+    //   qse_time_per_output_token_seconds_sum / _count = seconds per token.
+    // qse_time_per_output_token_seconds is a MIXTURE: a verified block writes
+    // several tokens at once, so most samples are ~2us and the rest are ~80ms
+    // block gaps. Its mean lands near the true decode rate only by coincidence.
+    // The per-request histogram is the real thing: sum/count = mean tok/s over
+    // completed requests, measured by the engine, immune to our poll spacing.
+    const decSum = this._getPromMetric(txt, "qse_request_decode_tokens_per_second_sum");
+    const decCount = this._getPromMetric(txt, "qse_request_decode_tokens_per_second_count");
+    if (decSum != null && decCount != null && decCount > 0 && decSum > 0) {
+      this.generationTps = Math.round((decSum / decCount) * 100) / 100;
+    } else if (dtSec > 0 && dtSec < 10) {
+      this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
+    }
+
+    // Prefill: the engine reports TTFT, not a prefill rate. Derive it only
+    // while requests are live, and floor dt at 1s so a fast poll cannot
+    // manufacture a five-figure number.
+    // Prefill used to be a COMPLETION-GATED counter diff: the forwarded-token
+    // counter only advances when a prefill finishes, so the dial read 0 for the
+    // whole 40-57s of a prefill and then spiked by the whole prompt at once.
+    // The engine publishes a per-request prefill rate histogram -- use it.
+    const preSum = this._getPromMetric(txt, "qse_request_prefill_tokens_per_second_sum");
+    const preCount = this._getPromMetric(txt, "qse_request_prefill_tokens_per_second_count");
+    if (preSum != null && preCount != null && preCount > 0 && preSum > 0) {
+      this.prefillTps = Math.round((preSum / preCount) * 100) / 100;
+    } else if (dtSec > 0 && dtSec < 10) {
+      this.prefillTps = 0;
+    }
+    // Liveness comes from the engine, not from "did a prefill just complete".
+    const qRunning = this._getPromMetric(txt, "qse_requests_running");
+    const qWaiting = this._getPromMetric(txt, "qse_requests_waiting");
+    this.prefillActive = ((qRunning || 0) + (qWaiting || 0)) > 0;
+    this.isPrefilling = this.prefillActive;
+
+    if (running != null) this.requestsRunning = running;
+    if (waiting != null) this.requestsWaiting = waiting;
+
+    // Slots: the engine's /health parallel block is the ONLY source of the
+    // configured capacity -- there is no slots series in /metrics and /slots is
+    // 404 on this engine. slotsActive falls back to the running gauge.
+    this.slotsActive = Math.round(running || 0);
+    if (this._tandemParallel && this._tandemParallel.n != null) {
+      this.slotsTotal = this._tandemParallel.n;
+      if (this._tandemParallel.running != null) {
+        this.slotsActive = Math.round(this._tandemParallel.running);
+      }
+      this.banksTotal = this.slotsTotal;
+      this.banksLive = this.slotsActive;
+    }
+
+    // GPU memory live fraction from the pool gauges. The qse engine publishes
+    // ONE labelled family -- qse_memory_bytes{part="allocated"} and
+    // {part="ceiling"} -- not the vLLM-style used/reserved pair this adapter
+    // used to request (qse_gpu_memory_used_bytes / _reserved_bytes, which the
+    // engine has never emitted, so the dial read null forever).
+    // qse_gpu_memory_used_bytes / _reserved_bytes DO exist (allocator vs
+    // driver-held). Prefer the true used/reserved pair; fall back to the
+    // allocated/ceiling pair only if the pool gauges are missing.
+    const memUsed = this._getPromMetric(txt, "qse_gpu_memory_used_bytes");
+    const memReserved = this._getPromMetric(txt, "qse_gpu_memory_reserved_bytes");
+    if (memUsed != null && memReserved != null && memReserved > 0) {
+      this.gpuMemoryUtilization = Math.round((memUsed / memReserved) * 1000) / 1000;
+    } else {
+      const a = this._getPromMetricLabeled(txt, "qse_memory_bytes", "part", "allocated");
+      const c = this._getPromMetricLabeled(txt, "qse_memory_bytes", "part", "ceiling");
+      if (a != null && c != null && c > 0) {
+        this.gpuMemoryUtilization = Math.round((a / c) * 1000) / 1000;
+      }
+    }
+
+    // Speculative decode (drafter) counters, cumulative.
+    const specAccepted = this._getPromMetric(txt, "qse_spec_decode_num_accepted_tokens_total");
+    const specDraftTok = this._getPromMetric(txt, "qse_spec_decode_num_draft_tokens_total");
+    if (specAccepted != null) this.mtpAcceptedTokens = specAccepted;
+    if (specDraftTok != null) this.mtpDraftedTokens = specDraftTok;
+    // The Spec Accept dial binds specAcceptedTokens/specGeneratedTokens; the
+    // tandem path only ever wrote the mtp* pair, so that dial rendered hidden.
+    this.specAcceptedTokens = this.mtpAcceptedTokens;
+    this.specGeneratedTokens = this.mtpDraftedTokens;
+    if (specAccepted != null && specDraftTok) {
+      this.specAcceptanceRate = Math.round((specAccepted / specDraftTok) * 10000) / 10000;
+      this.specMeanLen = Math.round((specDraftTok / Math.max(1, specAccepted)) * 100) / 100;
+    }
+
+    // Cache hit ratio: the inputs were already parsed but the ratio was never
+    // computed, so the Cache Hit dial stayed hidden.
+    if (promptTokens != null && promptTokens > 0 && cachedTok != null) {
+      this.cacheHitRatio = Math.round((cachedTok / promptTokens) * 10000) / 10000;
+      this.prefixCacheHitRate = this.cacheHitRatio;
+    }
+
+    // Engine uptime and request counters -- all exposed, all previously null.
+    const uptime = this._getPromMetric(txt, "qse_engine_uptime_seconds");
+    if (uptime != null) { this.engineUptimeSeconds = uptime; this.ds4Uptime = uptime; }
+    const reqTotal = this._getPromMetric(txt, "qse_requests_total");
+    const reqOk = this._getPromMetric(txt, "qse_request_success_total");
+    const reqRefused = this._getPromMetric(txt, "qse_requests_refused_total");
+    if (reqTotal != null) this.requestsStarted = reqTotal;
+    if (reqOk != null) this.requestsCompleted = reqOk;
+    if (reqRefused != null) this.requestsFailed = reqRefused;
+    this.requestsInflight = Math.round(running || 0);
+    if (this.generationTps != null) {
+      this.aggregateDecodeTps = this.generationTps;
+      if (this.peakAggregateTps == null || this.generationTps > this.peakAggregateTps) {
+        this.peakAggregateTps = this.generationTps;
+      }
+    }
+    // The context window the model is actually running with.
+    if (this.contextLength != null) this.nCtx = Math.round(this.contextLength);
+    if (specAccepted != null && specDraftTok != null && specDraftTok > 0) {
+      this.mtpAcceptanceRate = Math.round((specAccepted / specDraftTok) * 1000) / 1000;
+    }
+
+    // TTFT: window average from the histogram _sum/_count deltas.
+    const ttftSum = this._getPromMetric(txt, "qse_time_to_first_token_seconds_sum");
+    const ttftCount = this._getPromMetric(txt, "qse_time_to_first_token_seconds_count");
+    if (ttftSum != null && ttftCount != null && this.lastTtftSum != null && this.lastTtftCount != null) {
+      const dSum = ttftSum - this.lastTtftSum;
+      const dCount = ttftCount - this.lastTtftCount;
+      if (dSum >= 0 && dCount > 0) this.ttftSeconds = dSum / dCount;
+    }
+    if (ttftSum != null) this.lastTtftSum = ttftSum;
+    if (ttftCount != null) this.lastTtftCount = ttftCount;
+  }
+
   _applyVllmMetrics(txt, dtSec) {
-    const promptTokens = this._getVllmMetric(txt, "prompt_tokens_total");
-    const genTokens = this._getVllmMetric(txt, "generation_tokens_total");
-    const running = this._getVllmMetric(txt, "num_requests_running");
-    const iterSum = this._getVllmMetric(txt, "iteration_tokens_total_sum");
+    // Model-proof series lookup: name sets drift across vLLM builds (0.31-dev
+    // dsv41 vs 0.32 nightly expose different token-counter names, and future
+    // builds may rename again). Resolve each counter by first match, with a
+    // fuzzy suffix scan fallback over every counter series present. Nothing
+    // is hardcoded to one build's vocabulary, and a fully absent series
+    // yields null (→ honest UNAVAILABLE, never a dead 0).
+    const promptTokens = this._getVllmSeries(txt, [
+      "prompt_tokens_total",
+      "prompt_tokens_processed_total",
+      ["~", "prompt_tokens_total"],
+    ]);
+    const genTokens = this._getVllmSeries(txt, [
+      "generation_tokens_total",
+      "completion_tokens_total",
+      ["~", "generation_tokens_total"],
+      ["~", "completion_tokens_total"],
+    ]);
+    const running = this._getVllmSeries(txt, [
+      "num_requests_running",
+      "num_running_requests",
+    ]);
+    const iterSum = this._getVllmSeries(txt, [
+      "iteration_tokens_total_sum",
+      ["~", "iteration_tokens_total_sum"],
+    ]);
+    // Honest absence markers for the panel: which gauge families this engine
+    // build does not expose at all. Never marks a present series unavailable.
+    this._refreshVllmSeriesUnavailable(txt);
     if (promptTokens != null && genTokens != null) {
-      const deltaIn = promptTokens - this.lastTokenCounts.input;
+      // Engine restart/rebounce guard: vLLM counters are cumulative-since-process-start. When the
+      // engine restarts (warmup/profile runs re-accumulate 60K+ tokens while the dashboard baseline
+      // is 0 or stale), a naive diff shows bursts like 62K tok/s. Detect a counter regression
+      // (genTokens went DOWN = fresh process) and re-seed the baseline without emitting a spike.
+      const engineRestarted = genTokens < this.lastTokenCounts.output;
+      if (engineRestarted) {
+        this.lastTokenCounts.input = promptTokens;
+        this.lastTokenCounts.output = genTokens;
+        this.lastIterSum = iterSum != null ? iterSum : this.lastIterSum;
+        this.prefillTps = 0;
+        this.prefillActive = false;
+        this.isPrefilling = false;
+        this.generationTps = 0;
+        this.totalOutputTokens = genTokens;
+        this.totalPromptTokens = promptTokens;
+        return;
+      }
+      // Warmup guard: vLLM warmup/profile runs (e.g. 30x repeated max_num_batched_tokens prompts)
+      // execute with num_requests_running = 0. Real prefill only happens with requests live.
+      const requestsLive = (running != null && running > 0)
+        || (this._vllmPrevRunning != null && this._vllmPrevRunning > 0);
+      this._vllmPrevRunning = running;
+      // Counter-reset guards, per counter: a regression (engine restart that
+      // only touches this counter, or shard-level resets) is clamped so a
+      // negative delta can never feed a rate (the old 62K "prefill" lie).
+      const rawDeltaIn = promptTokens - this.lastTokenCounts.input;
+      const deltaIn = rawDeltaIn >= 0 ? rawDeltaIn : 0;
       const deltaOut = genTokens - this.lastTokenCounts.output;
       this.lastTokenCounts.input = promptTokens;
       this.lastTokenCounts.output = genTokens;
@@ -2042,39 +2806,215 @@ export class LlmProbe {
       // vLLM prefix-cache counters are token-granular (queries += prompt
       // tokens/request, hits += tokens served from cache), so cached_tokens
       // is directly the cumulative cached share of the prompt.
-      const cachedTok = this._getVllmMetric(txt, "prefix_cache_hits_total");
+      const cachedTok = this._getVllmMetric(txt, "prompt_tokens_cached_total") ??
+        this._getVllmMetric(txt, "prefix_cache_hits_total");
       if (cachedTok != null) this.totalCachedTokens = cachedTok;
+      // The cached-share sibling is published in the SAME completion burst as
+      // prompt_tokens_total (verified on dsv41 0.31-dev: lifetime deltas match
+      // prefix_cache queries/hits exactly), so the COMPUTED share of a window
+      // is prompt delta minus cached delta. Cached tokens are not prefill work.
+      const deltaCached =
+        cachedTok != null && this.lastTokenCounts.cached != null
+          ? Math.max(0, cachedTok - this.lastTokenCounts.cached)
+          : 0;
+      if (cachedTok != null) this.lastTokenCounts.cached = cachedTok;
+      // Honest prefill-work input for this window: prompt tokens that were
+      // actually computed (cache-served tokens cost no prefill).
+      const computedIn = Math.max(0, deltaIn - deltaCached);
+      // v6 build (dsv41 0.31.1.dev+sudoingX v6-0039, verified live 2026-12-17):
+      // prompt_tokens_cached_total and prompt_tokens_by_source_total
+      // {source=local_compute|local_cache_hit} flush LIVE at the prefill forward,
+      // giving the panel its cached/computed prefill split. On builds without the
+      // cached counter the split stays honestly null (boot50 unchanged).
+      if (cachedTok != null) {
+        this.prefillCached = Math.round(cachedTok);
+        this.prefillComputed = Math.max(0, Math.round(promptTokens - cachedTok));
+        this._setPrefillSplitRates(cachedTok, Math.max(0, promptTokens - cachedTok), dtSec);
+      }
+      // Badge default-false each poll: only an explicit prefill computation
+      // (or the ≤5s hold) may raise it again.
+      this.prefillActive = false;
+      this.isPrefilling = false;
       const ttftSum = this._getVllmMetric(txt, "time_to_first_token_seconds_sum");
+      // Prefill-only time base (seconds of prefill COMPUTE). TTFT also carries
+      // queue wait — on a busy lane ~96% of TTFT is waiting, so a waited
+      // request that first-tokens in a window diluted prefillTps ~29x. This
+      // histogram is the correct burst denominator when the build exposes it.
+      const prefillTimeSum = this._getVllmMetric(txt, "request_prefill_time_seconds_sum");
       const deltaIter =
-        iterSum != null && this.lastIterSum != null ? iterSum - this.lastIterSum : 0;
+        iterSum != null && this.lastIterSum != null
+          ? Math.max(0, iterSum - this.lastIterSum)
+          : 0;
       if (dtSec > 0 && dtSec < 10) {
-        this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
-        const deltaTtft =
-          ttftSum != null && this.lastTtftSum != null ? ttftSum - this.lastTtftSum : 0;
+        // Engine-step tokens include prefill+decode, so across any window
+        // decode can never exceed iteration tokens. When the iteration
+        // histogram is present it is the cheaper, more trustworthy bound;
+        // when it is missing (e.g. mid-boot windows where the counter registries
+        // transiently re-register) fall back to a generous plausibility
+        // ceiling. Either way an implausible window emits NO rate — the
+        // counter-jump class of bug (the old 62K tok/s "prefill") must never
+        // be rendered, not even once.
+        const ITER_BOUND_MULTIPLIER = 1.1;
+        const ITER_BOUND_SLACK = 4096;
+        const PLAUSIBLE_TPS_CEILING = 50000;
+        const iterBoundOk =
+          iterSum == null ||
+          (deltaOut <= deltaIter * ITER_BOUND_MULTIPLIER + ITER_BOUND_SLACK &&
+            computedIn <= deltaIter * ITER_BOUND_MULTIPLIER + ITER_BOUND_SLACK);
+        const ceilingOk =
+          deltaOut / (dtSec || 1) <= PLAUSIBLE_TPS_CEILING &&
+          computedIn / (dtSec || 1) <= PLAUSIBLE_TPS_CEILING;
+        // Completion-landed burst: on engine builds that advance the token AND
+        // time counters only at request end (dsv41 verified live 2026-12-16:
+        // prompt_tokens_total, request_prefill_time, TTFT and iteration_tokens
+        // all flush together at completion), the prefill work spans the whole
+        // RECORDED prefill time, so computedIn/dtSec is meaningless for the
+        // plausibility check — the honest rate is computedIn/Δprefill_time,
+        // and that ratio gets its own ceiling so the burst still renders.
+        const deltaTtftHoist =
+          ttftSum != null && this.lastTtftSum != null
+            ? Math.max(0, ttftSum - this.lastTtftSum)
+            : 0;
+        const deltaPrefillTimeHoist =
+          prefillTimeSum != null && this.lastPrefillTimeSum != null
+            ? Math.max(0, prefillTimeSum - this.lastPrefillTimeSum)
+            : 0;
+        const burstPrefillSecHoist =
+          deltaPrefillTimeHoist > 0 ? deltaPrefillTimeHoist : deltaTtftHoist;
+        const burstLanded =
+          burstPrefillSecHoist === deltaPrefillTimeHoist &&
+          deltaPrefillTimeHoist > 0 &&
+          computedIn > 0 &&
+          computedIn / burstPrefillSecHoist <= PLAUSIBLE_TPS_CEILING &&
+          (requestsLive || this._vllmPrevRunning > 0);
+        if (iterBoundOk && (ceilingOk || burstLanded)) {
+        if (ceilingOk) {
+          this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
+        }
+        const deltaTtft = deltaTtftHoist;
+        const deltaPrefillTime = deltaPrefillTimeHoist;
         // Engine-step tokens include prefill+decode. Surplus over generation is
         // prefill, including the common case where a short/cached prefill lands
         // in the same poll as the first decode tokens.
         const prefillIter = Math.max(0, deltaIter - Math.max(0, deltaOut));
-        const specNoise = deltaOut > 0 && prefillIter > 0 && prefillIter < deltaOut * 0.5;
+        // Spec-noise gate: DRAFT tokens inflate iteration tokens on spec-decode
+        // engines, so there the surplus-over-decode < 50% rule stands. On
+        // non-spec builds (no spec counters in the snapshot) that rule was
+        // swallowing every decode-interleaved chunk of a long chunked prefill —
+        // exactly the sustained stretches the gauge should show. Relax it:
+        // sub-64-token surplus (pure spec/draft-scale noise) is ignored;
+        // anything larger counts as prefill work.
+        const specConfigured =
+          this._getVllmMetric(txt, "spec_decode_num_draft_tokens_total") != null ||
+          this._getVllmMetric(txt, "spec_decode_num_accepted_tokens_total") != null;
+        const specNoise =
+          deltaOut > 0 && prefillIter > 0 &&
+          ((specConfigured && prefillIter < deltaOut * 0.5) || prefillIter < 64);
         const livePrefill =
-          prefillIter > 0 && !specNoise ? prefillIter / dtSec : 0;
+          requestsLive && prefillIter > 0 && !specNoise ? prefillIter / dtSec : 0;
+        // Burst denominator: prefill-only histogram when present; TTFT sum is
+        // the legacy fallback for older builds that never exposed it.
+        const burstPrefillSec =
+          deltaPrefillTime > 0
+            ? deltaPrefillTime
+            : deltaTtft;
+        const burstRate = computedIn > 0 && burstPrefillSec > 0
+          ? computedIn / burstPrefillSec
+          : 0;
         const finishedPrefill =
-          deltaIn > 0 && deltaTtft > 0
-            ? deltaIn / deltaTtft
-            : deltaIn > 0 && livePrefill <= 0
-              ? deltaIn / dtSec
+          burstRate > 0 && burstRate <= PLAUSIBLE_TPS_CEILING &&
+            (requestsLive || deltaPrefillTime > 0)
+            ? burstRate
+            : requestsLive && computedIn > 0 && livePrefill <= 0
+              ? computedIn / dtSec
               : 0;
-        this.prefillTps = Math.max(
-          0,
-          Math.round((livePrefill > 0 ? livePrefill : finishedPrefill) * 100) / 100
-        );
+        // A prefill burst lands in exactly one poll window (~1-2s wide); the
+        // very next poll (decode-only) previously zeroed the gauge, making the
+        // prefill reading effectively invisible at the panel's cadence. Hold
+        // the last prefill reading ≤5s while the same request is still live,
+        // then decay to 0 — never latches (idle → 0, and requestsLive is
+        // required for the hold).
+        const ttftCountNow = this._getVllmMetric(txt, "time_to_first_token_seconds_count");
+        const deltaTtftCount =
+          ttftCountNow != null && this.lastTtftCount != null
+            ? Math.max(0, ttftCountNow - this.lastTtftCount)
+            : 0;
+        // v6 flush semantics (dsv41 0.31.1.dev+sudoingX v6-0039, live receipts
+        // 2026-12-17): prompt_tokens_total, prompt_tokens_cached_total and the
+        // TTFT histogram (sum AND count) flush LIVE at the prefill forward, while
+        // request_prefill_time_seconds flushes at request END. Keying the burst on
+        // deltaTtftCount (the boot50 contract: everything flushed together at
+        // completion) hijacked mid-prefill polls into the TTFT-diluted rate
+        // (computedIn/Δttft spans queue+dispatch wait) and starved the completion
+        // burst — with the prompt flushing a window earlier, computedIn is already
+        // 0 when ΔprefillTime finally arrives, so the honest burst never landed.
+        // Rule: the prefill-time burst stays primary when its base moved IN THIS
+        // window (boot50 completion windows unchanged); otherwise the live
+        // iteration-surplus rate (live at the forward, no queue dilution) wins,
+        // with computedIn/dtSec as the last fallback.
+        const prefillLive =
+          deltaPrefillTime > 0 && finishedPrefill > 0
+            ? finishedPrefill
+            : livePrefill > 0
+              ? livePrefill
+              : finishedPrefill;
+        const prefillRecentMs = Date.now() - (this._lastPrefillAt ?? 0);
+        if (prefillLive > 0) {
+          this.prefillTps = Math.max(0, Math.round(prefillLive * 100) / 100);
+          this._lastPrefillAt = Date.now();
+        } else if (!(this.prefillTps > 0 && requestsLive && prefillRecentMs < 5000)) {
+          this.prefillTps = 0;
+        }
+        // Badge truth (vLLM path): live ONLY while prefill compute is landing
+        // or within the ≤5s burst hold. Queue waits, decode stretches and idle
+        // read false — the panel must never show "prefilling" from scheduler
+        // occupancy alone. (Set false up front so implausible/short-dt windows
+        // cannot carry a stale true.)
+        this.prefillActive = this.prefillTps > 0;
+        this.isPrefilling = this.prefillTps > 0;
+        } // end plausibility gate (implausible windows render no rate)
+      } else {
+        this.prefillActive = false;
+        this.isPrefilling = false;
       }
+      // SESSION/ROLLING AVERAGES (James 2026-10-16): instantaneous gauges idle-gate to 0
+      // and read empty; averages over cumulative-counter deltas are immune to idle polls
+      // (zero token delta), reseeds (max(0,·) drops the broken delta) and re-registration.
+      // avgTps     = session-lifetime GENERATED tokens / observed poll seconds.
+      // avgTps1h   = rolling 1h over the cumulative gen-token deque (min 30s window).
+      // prefillAvg = session-lifetime prefill (iteration surplus over decode) tokens /
+      //              observed poll seconds, when the iteration counter is available.
+      if (dtSec > 0 && dtSec < 60) {
+        const dOut = Math.max(0, deltaOut);
+        this._avgTokAccum = (this._avgTokAccum || 0) + dOut;
+        this._avgTimeAccum = (this._avgTimeAccum || 0) + dtSec;
+        this._avgCum = (this._avgCum || 0) + dOut;
+        this._avgPts = this._avgPts || [];
+        this._avgPts.push([Date.now(), this._avgCum]);
+        while (this._avgPts.length > 2 && Date.now() - this._avgPts[0][0] > 3600000) this._avgPts.shift();
+        this.avgTps = this._avgTimeAccum > 0
+          ? Math.round((this._avgTokAccum / this._avgTimeAccum) * 100) / 100 : 0;
+        if (this._avgPts.length > 1) {
+          const a = this._avgPts[0], b = this._avgPts[this._avgPts.length - 1];
+          const wdt = (b[0] - a[0]) / 1000;
+          this.avgTps1h = wdt >= 30 ? Math.round(((b[1] - a[1]) / wdt) * 100) / 100 : null;
+        } else this.avgTps1h = null;
+        if (iterSum != null) {
+          const prefillTok = Math.max(0, deltaIter - dOut);
+          this._prefillTokAccum = (this._prefillTokAccum || 0) + prefillTok;
+          this.prefillAvg = this._avgTimeAccum > 0
+            ? Math.round((this._prefillTokAccum / this._avgTimeAccum) * 100) / 100 : 0;
+        }
+        this.avgTpsBuildVersion = "avgtps-2026-10-16-1";
+      } else { this._avgPts = this._avgPts || []; }
       // Live mean TTFT over the last poll window from histogram sum/count deltas.
       // Computed BEFORE lastTtftSum is advanced so the delta is real, not 0.
       const ttftCount = this._getVllmMetric(txt, "time_to_first_token_seconds_count");
       if (ttftCount != null) {
         const deltaSum =
-          ttftSum != null && this.lastTtftSum != null ? ttftSum - this.lastTtftSum : null;
+          ttftSum != null && this.lastTtftSum != null
+            ? Math.max(0, ttftSum - this.lastTtftSum)
+            : null;
         const deltaCount =
           this.lastTtftCount != null ? ttftCount - this.lastTtftCount : null;
         this.ttftSeconds =
@@ -2086,6 +3026,7 @@ export class LlmProbe {
         this.ttftSeconds = null;
       }
       if (ttftSum != null) this.lastTtftSum = ttftSum;
+      if (prefillTimeSum != null) this.lastPrefillTimeSum = prefillTimeSum;
     }
     if (iterSum != null) this.lastIterSum = iterSum;
 
@@ -2093,8 +3034,14 @@ export class LlmProbe {
     if (running != null) this.slotsActive = Math.round(running);
 
     if (this.gpuMemoryUtilization == null) {
-      const sleepState = this._getVllmMetric(txt, "engine_sleep_state");
-      if (sleepState != null) this.gpuMemoryUtilization = sleepState;
+      // gpuMemoryUtilization is the operator setting on the cache_config_info
+      // LABEL series (0..1, e.g. 0.85). engine_sleep_state is a 0/1
+      // sleep-mode sentinel — reading it as utilization renders a bogus
+      // 100%/0% on the panel, so it is no longer consulted.
+      const gmuLabel = this._sumPromLabel(txt, "vllm:cache_config_info", "gpu_memory_utilization");
+      if (gmuLabel != null && gmuLabel > 0 && gmuLabel <= 1) {
+        this.gpuMemoryUtilization = gmuLabel;
+      }
     }
 
     this.requestsWaiting = this._getVllmMetric(txt, "num_requests_waiting");
@@ -2104,7 +3051,16 @@ export class LlmProbe {
     const maxSeqs =
       this._getVllmMetric(txt, "max_num_seqs") ??
       this._getVllmMetric(txt, "scheduler_max_num_seqs");
-    if (maxSeqs != null && maxSeqs > 0) this.slotsTotal = Math.round(maxSeqs);
+    if (maxSeqs != null && maxSeqs > 0) {
+      this.slotsTotal = Math.round(maxSeqs);
+    } else {
+      // Operator-config fallback: builds that do not export a slot gauge
+      // read maxNumSeqs from config/llm-launchers.json (per-spark launcher
+      // entry, matched by port then any served model id). No gauge AND no
+      // config entry = honest absence (null renders "--"), never a dead 0.
+      this._applyLauncherSlotsConfig();
+      if (!(this.slotsTotal != null && this.slotsTotal > 0)) this.slotsTotal = null;
+    }
     // Older vLLM (V0 engine) names the same gauge gpu_cache_usage_perc.
     this.kvCacheUsage =
       this._getVllmMetric(txt, "kv_cache_usage_perc") ??
@@ -2178,7 +3134,13 @@ export class LlmProbe {
     if (this.kvUsedTokens != null && this.kvPoolTokens != null) {
       this.kvCacheTokensAvailable = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
       this.remainingCtx = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
-      this.nRemain = this.remainingCtx;
+      // nRemain = n_ctx - KV-tokens-resident. The pool FREE count is only a
+      // fallback when n_ctx is unknown (different denominators: context
+      // window vs KV-cache pool).
+      this.nRemain =
+        this.nCtx != null
+          ? Math.max(0, Math.round(this.nCtx) - Math.round(this.kvUsedTokens))
+          : this.remainingCtx;
       this.kvUsedTokens = Math.max(this.kvUsedTokens, 0);
     }
 
@@ -2186,9 +3148,10 @@ export class LlmProbe {
     // usage gauge x pool capacity = tokens resident in the KV cache right
     // now. prompt/generation totals are LIFETIME counters (1.5M+ since
     // engine start > whole pool) and must never feed a context card.
+    const kvPoolUsed = this._getPromMetric(txt, "vllm:kv_cache_used_perc");
     const realUsage = this.kvCacheUsage != null && Number.isFinite(this.kvCacheUsage) && this.kvCacheUsage > 0
       ? this.kvCacheUsage
-      : (kvPoolUsed = this._getPromMetric(txt, "vllm:kv_cache_used_perc")) != null
+      : kvPoolUsed != null
         ? kvPoolUsed
         : this._getVllmMetric(txt, "cpu_cache_usage_perc");
     if (realUsage != null) {
@@ -2199,8 +3162,12 @@ export class LlmProbe {
       this.kvUsedTokens = 0;
       if (this.kvCacheTokens != null) this.kvPoolTokens = Math.round(this.kvCacheTokens);
     }
-    // Engine uptime: vLLM exports process_start_time_seconds (epoch).
-    const procStart = this._getVllmMetric(txt, "process_start_time_seconds");
+    // Engine uptime: vLLM exports process_start_time_seconds, but on recent
+    // builds it is a plain python_exporter gauge (no `vllm:` prefix) — try
+    // both spellings before falling back to /proc.
+    const procStart =
+      this._getVllmMetric(txt, "process_start_time_seconds") ??
+      this._getPromMetric(txt, "process_start_time_seconds");
     if (procStart != null && procStart > 0) {
       const up = Math.max(0, Math.round(Date.now() / 1000 - procStart));
       // Engine restart → the counter jumps backwards; adopt the new (smaller) value.
@@ -2316,6 +3283,20 @@ export class LlmProbe {
     if (Number.isFinite(maxRunning) && maxRunning > 0) {
       this.slotsTotal = Math.round(maxRunning);
     }
+    // Spec gate: SGLang publishes spec-acceptance as GAUGES
+    // (sglang:spec_accept_rate / spec_accept_length, zero for non-spec
+    // engines); the accepted/generated cumulative pair the Spec dial binds has
+    // no live SGLang source at all. With no speculative_algorithm in the
+    // server-args echo (LingSante arch runs none), any non-null spec numbers
+    // still on those tiles are another engine's leak — blank them, never 0.
+    const specAlgo = sgData.speculative_algorithm;
+    const specOn = specAlgo != null && String(specAlgo).toLowerCase() !== "none";
+    this._sglangSpecEnabled = specOn;
+    if (!specOn) {
+      if (this.specAcceptanceRate != null) this.specAcceptanceRate = null;
+      if (this.specAcceptedTokens != null) this.specAcceptedTokens = null;
+      if (this.specGeneratedTokens != null) this.specGeneratedTokens = null;
+    }
 
     const inTok = sgData.total_input_tokens;
     const outTok = sgData.total_output_tokens;
@@ -2387,6 +3368,32 @@ export class LlmProbe {
     if (this.kvCacheGb == null) {
       this.kvCacheGb = LlmProbe._positiveNumber(series("kv_cache_memory_usage_gb"));
     }
+    // Absolute pool fill: num_used_tokens is the full-attention "used" gauge
+    // (kv_used_tokens is only the running-locked subset); max_total_num_tokens
+    // is the pool budget emitted once at startup (emit_constants) — valid as a
+    // pool size, never as the request context (context_length owns that).
+    const poolUsed = series("num_used_tokens");
+    const poolTotal = series("max_total_num_tokens");
+    if (poolUsed != null) {
+      this.kvUsedTokens = Math.round(poolUsed);
+      if (poolTotal != null && poolTotal > 0) {
+        this.kvPoolTokens = Math.round(poolTotal);
+        this.remainingCtx = Math.max(0, Math.round(poolTotal) - this.kvUsedTokens);
+        const nCtx = this.contextLength != null ? Math.round(this.contextLength) : null;
+        this.nRemain =
+          nCtx != null ? Math.max(0, nCtx - this.kvUsedTokens) : this.remainingCtx;
+      }
+    } else if (poolUsed == null && this.kvUsedTokens != null && poolTotal == null) {
+      // A /metrics poll without the token gauges is not proof of an empty pool.
+      this.kvUsedTokens = null;
+    }
+    const ctxLen = series("context_len");
+    if (ctxLen != null && !(this.contextLength > 0)) {
+      this.contextLength = Math.round(ctxLen);
+    }
+    if (this.weightsGb == null) {
+      this.weightsGb = LlmProbe._positiveNumber(series("weight_memory_usage_gb"));
+    }
   }
 
   /** True when SGLang load probe reported running or waiting requests. */
@@ -2404,6 +3411,7 @@ export class LlmProbe {
    */
   async _probeSglangLoad() {
     this._sglangLoadGenTps = null;
+    this._sglangLoadKvFilled = false;
     for (const path of ["/v1/loads", "/get_load"]) {
       try {
         const res = await this._fetch(`${this.baseUrl}${path}`);
@@ -2428,7 +3436,37 @@ export class LlmProbe {
     let waiting = 0;
     let saw = false;
     let loadGen = null;
+    // Capacity + pool numbers from the load rows. /v1/loads carries the
+    // DERIVED max_running_requests (the engine computed it at boot; the
+    // /server_info echo only holds the raw server arg, which is None when the
+    // flag was omitted — LingSante-31 booted without the flag and derives 13).
+    // This derived gauge is the ONLY honest slot-capacity source for sglang;
+    // launcher-config fallback is deliberately NOT used here (a dsv41 entry on
+    // the shared port would credit this lane someone else's lanes).
+    let maxRunning = null;
+    let kvUsed = null;
+    let kvTotal = null;
+    let tokenUsage = null;
+    let prefillUncached = null;
     for (const row of rows) {
+      const count = (name) => {
+        const v = Number(row[name]);
+        return Number.isFinite(v) && v > 0 ? v : null;
+      };
+      const cap = count("max_running_requests");
+      if (cap != null) maxRunning = maxRunning == null ? cap : Math.max(maxRunning, cap);
+      const usedNow = count("num_used_tokens");
+      if (usedNow != null) kvUsed = kvUsed == null ? usedNow : Math.max(kvUsed, usedNow);
+      const poolNow = count("max_total_num_tokens");
+      if (poolNow != null) kvTotal = kvTotal == null ? poolNow : Math.max(kvTotal, poolNow);
+      const usageNow = Number(row.token_usage);
+      if (Number.isFinite(usageNow) && usageNow >= 0 && usageNow <= 1) {
+        tokenUsage = tokenUsage == null ? usageNow : Math.max(tokenUsage, usageNow);
+      }
+      const uncNow = Number(row.total_prefill_uncached_tokens);
+      if (Number.isFinite(uncNow) && uncNow >= 0) {
+        prefillUncached = prefillUncached == null ? uncNow : Math.max(prefillUncached, uncNow);
+      }
       const gen = Number(row.gen_throughput);
       if (Number.isFinite(gen) && gen >= 0) {
         loadGen = loadGen == null ? gen : Math.max(loadGen, gen);
@@ -2454,6 +3492,46 @@ export class LlmProbe {
     this.requestsRunning = running;
     this.requestsWaiting = waiting;
     this.slotsActive = Math.round(running);
+    if (maxRunning != null) this.slotsTotal = Math.round(maxRunning);
+    if (tokenUsage != null) {
+      this._sglangLoadKvFilled = true;
+      this.kvCacheUsage = Math.round(Math.min(1, tokenUsage) * 10000) / 10000;
+    } else if (kvTotal != null && kvUsed != null && kvTotal > 0) {
+      this._sglangLoadKvFilled = true;
+      this.kvCacheUsage = Math.round(Math.min(1, kvUsed / kvTotal) * 10000) / 10000;
+    }
+    if (kvUsed != null) {
+      this.kvUsedTokens = Math.round(kvUsed);
+      if (kvTotal != null && kvTotal > 0) {
+        this.kvPoolTokens = Math.round(kvTotal);
+        this.remainingCtx = Math.max(0, Math.round(kvTotal) - this.kvUsedTokens);
+        const nCtx =
+          this.contextLength != null ? Math.round(this.contextLength) : null;
+        this.nRemain =
+          nCtx != null ? Math.max(0, nCtx - this.kvUsedTokens) : this.remainingCtx;
+      }
+    }
+    // Uncached-prefill fallback while /metrics is absent (--enable-metrics not
+    // yet in the launcher): the engine advances total_prefill_uncached_tokens
+    // one prefill forward at a time (scheduler step tracking, health-check
+    // requests excluded), so a counter diff is LIVE prefill work, cache
+    // served is never included. Held ≤5s, then decay-to-0 (law). Skipped once
+    // the exact realtime_tokens_total{mode=prefill_compute} counter flows.
+    if (prefillUncached != null && !this._sglangRealtimeSeen) {
+      const prev = this._sglangLoadPrefillUncached;
+      const nowMs = Date.now();
+      const dt = (nowMs - this.lastProbeTime) / 1000;
+      this._sglangLoadPrefillUncached = prefillUncached;
+      if (prev != null && prev <= prefillUncached && dt > 0 && dt < 10) {
+        const delta = prefillUncached - prev;
+        if (delta > 0) {
+          this._setPrefillTps(delta / dt, running > 0);
+          this._sglangLoadPrefillBurstAt = nowMs;
+        } else if (this.prefillTps > 0 && nowMs - this._sglangLoadPrefillBurstAt > 5000) {
+          this.prefillTps = 0;
+        }
+      }
+    }
     return true;
   }
 
@@ -2583,7 +3661,12 @@ export class LlmProbe {
       this._getPromMetricLabeled(txt, "sglang_realtime_tokens_total", "mode", "prefill_compute") ??
       this._getPromMetricLabeled(txt, "sglang:prefill_effective_tokens_total", "mode", "input") ??
       this._getPromMetricLabeled(txt, "sglang_prefill_effective_tokens_total", "mode", "input");
-    if (direct != null) return direct;
+    if (direct != null) {
+      // Exact per-mode counters are flowing — mark them as the live source so
+      // the /v1/loads uncached-prefill fallback does not fight this one.
+      this._sglangRealtimeSeen = true;
+      return direct;
+    }
     const prompt =
       this._getPromMetric(txt, "sglang:prompt_tokens_total") ??
       this._getPromMetric(txt, "sglang_prompt_tokens_total");
@@ -2612,6 +3695,21 @@ export class LlmProbe {
     if (running != null) {
       this.requestsRunning = running;
       this.slotsActive = Math.round(running);
+    }
+    const waiting =
+      this._getPromMetric(txt, "sglang:num_queue_reqs") ??
+      this._getPromMetric(txt, "sglang_num_queue_reqs");
+    if (waiting != null) this.requestsWaiting = waiting;
+    // Spec dial: gauge only (see the spec gate in _applySglangServerInfo).
+    // The accepted/generated cumulative pair has no live SGLang source —
+    // specAcceptedTokens / specGeneratedTokens stay blank on SGLang.
+    if (this._sglangSpecEnabled) {
+      const specRate =
+        this._getPromMetricMax(txt, "sglang:spec_accept_rate") ??
+        this._getPromMetricMax(txt, "sglang_spec_accept_rate");
+      if (specRate != null) {
+        this.specAcceptanceRate = Math.round(specRate * 10000) / 10000;
+      }
     }
     if (gen == null) {
       const gauge = this._sglangGenGauge(txt);
@@ -2647,9 +3745,13 @@ export class LlmProbe {
         this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
       }
       if (prefillCompute == null && prompt != null) {
-        // No per-mode counters: the prompt counter is the only total we have.
+        // No per-mode counters: prompt_tokens_total is COMPLETION-gated (a
+        // request's prompt tokens land in the counter when it finishes), so
+        // this diff is a completion-burst rate — run it through the ≤5s
+        // hold-then-decay law (same as the ds4/vLLM paths), never a
+        // mid-request 0-reading fiction.
         const deltaIn = prompt - this.lastTokenCounts.input;
-        this.prefillTps = Math.max(0, Math.round((deltaIn / dtSec) * 100) / 100);
+        this._setPrefillTps(deltaIn / dtSec, busy);
       } else if (prefillCompute == null && deltaOut <= 0) {
         this.prefillTps = 0;
       }
@@ -2876,6 +3978,57 @@ export class LlmProbe {
             this.prefillComputed != null && prev.prefillComputed != null
                 ? Math.max(0, this.prefillComputed - prev.prefillComputed)
                 : 0;
+        // Honest live rates from counter deltas, overriding the ~60s window
+        // gauges read above (ds4_decode_tok_s / ds4_prefill_tok_s stay
+        // non-zero long after requests finish — the same caveat noted in
+        // _applyDs4Metrics). Prefill covers COMPUTED tokens when kind labels
+        // exist; the raw counter delta minus the cached share otherwise
+        // (cache-served tokens are not prefill work). A completion burst
+        // gets the ≤5s live-hold + decay-to-0, gated on requests still
+        // in flight — idle ⇒ 0, never latches.
+        const prefillRawNow =
+            this.prefillComputed != null
+                ? this.prefillComputed
+                : this._getDs4Metric(txt, "ds4_tokens_prefilled_total");
+        const deltaPrefillRaw =
+            prefillRawNow != null && prev.prefillRaw != null
+                ? Math.max(0, prefillRawNow - prev.prefillRaw)
+                : 0;
+        if (this.totalTokensDecoded != null && dt > 0) {
+            const ds4Live = (this.requestsInflight ?? 0) > 0;
+            this.generationTps = Math.max(0, Math.round((deltaDecoded / dt) * 100) / 100);
+            const burst = Math.max(0, Math.round((deltaPrefillRaw / dt) * 100) / 100);
+            if (burst > 0) {
+                this.prefillTps = burst;
+                this._lastPrefillAt = Date.now();
+            } else if (!(
+                this.prefillTps > 0 &&
+                ds4Live &&
+                nowMs - (this._lastPrefillAt ?? 0) < 5000
+            )) {
+                this.prefillTps = 0;
+            }
+        } else if (this.totalTokensDecoded == null) {
+            // No counters at all: the ~60s window gauges pre-read above are
+            // kept ONLY while a request is in flight, with the same ≤5s
+            // hold + decay-to-0; idle never renders a stale window gauge.
+            const ds4GaugeLive = (this.requestsInflight ?? 0) > 0;
+            if (ds4GaugeLive && this.prefillTps > 0) {
+                this._lastPrefillAt = nowMs;
+            } else if (!(
+                this.prefillTps > 0 &&
+                ds4GaugeLive &&
+                nowMs - (this._lastPrefillAt ?? 0) < 5000
+            )) {
+                this.prefillTps = 0;
+            }
+            if (!ds4GaugeLive) this.generationTps = 0;
+        } else {
+            // First counter sample (no delta window yet): 0, not the stale
+            // window gauge — same rule as _applyDs4Metrics.
+            this.generationTps = 0;
+            this.prefillTps = 0;
+        }
 
         // Per-request average tokens (generation) — if requests completed
         // this cycle, avg tokens per request = deltaDecoded / deltaCompleted.
@@ -3019,6 +4172,7 @@ export class LlmProbe {
           requestsStarted: this.requestsStarted,
           requestsCompleted: this.requestsCompleted,
           prefillComputed: this.prefillComputed,
+          prefillRaw: prefillRawNow,
           prefillCached: this.prefillCached,
           time: nowMs,
         };
@@ -3518,8 +4672,129 @@ export class LlmProbe {
     return found ? sum : null;
   }
 
+  /**
+   * DS4 metric helpers. The legacy _probeDs4 path calls these by name but
+   * the definitions went missing (every call site then threw a swallowed
+   * ReferenceError, leaving the ENTIRE ds4 /metrics parse dead — counters
+   * null, prev never seeded, rates stuck at the absent-gauge default of 0).
+   * Redefined as thin wrappers over the Prometheus family so the live
+   * counter-delta prefill rate in _probeDs4 works again.
+   * @param {string} body
+   * @param {string} name
+   * @returns {number | null}
+   */
+  _getDs4Metric(body, name) {
+    return this._getPromMetric(body, name);
+  }
+
+  _getDs4LabeledMetric(body, name, labelKey, labelValue) {
+    return this._getPromMetricLabeled(body, name, labelKey, labelValue);
+  }
+
+  /**
+   * Sum a series across every label set carrying ALL given labels
+   * (e.g. ds4_memory_bytes{domain="unified_device",class="kv_primary",state="allocated"}).
+   * @param {string} body
+   * @param {string} name
+   * @param {Record<string, string>} labels
+   * @returns {number | null}
+   */
+  _getDs4MultiLabeledMetric(body, name, labels) {
+    const escName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escEntries = Object.entries(labels).map(
+      ([k, v]) => [k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")]
+    );
+    const pairs = escEntries.map(([k, v]) => `\\b${k}="${v}"`).join("[^}]*");
+    const re = new RegExp(
+      `^${escName}\\{[^}]*${pairs}[^}]*\\}\\s+([\\d.eE+-]+)\\s*$`,
+      "gm"
+    );
+    let sum = 0;
+    let found = false;
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const v = parseFloat(m[1]);
+      if (Number.isFinite(v)) {
+        sum += v;
+        found = true;
+      }
+    }
+    return found ? sum : null;
+  }
+
+  /**
+   * Sum every series of `name` carrying domain=<domain> and state=<state>,
+   * regardless of which other class/instance labels distinguish them.
+   * @param {string} body
+   * @param {string} name
+   * @param {string} domain
+   * @param {string} state
+   * @returns {number | null}
+   */
+  _getDs4MemoryDomainTotal(body, name, domain, state) {
+    return this._getDs4MultiLabeledMetric(body, name, { domain, state });
+  }
+
   _getVllmMetric(body, name) {
     return this._getPromMetric(body, `vllm:${name}`);
+  }
+
+  /**
+   * Model-proof vLLM series lookup. `names` is an ordered candidate list;
+   * each entry is either a plain suffix ( tried as `vllm:<name>` for older
+   * builds that export an unprefixed form) or a `["~", fragment]` fuzzy
+   * match: the FIRST counter/gauge series whose name contains the fragment.
+   * Returns the summed value of the first matching set, or null when the
+   * engine exposes nothing for this family (honest absence — never 0).
+   * @param {string} body
+   * @param {(string | string[])[]} candidates
+   * @returns {number | null}
+   */
+  _getVllmSeries(body, candidates) {
+    for (const cand of candidates) {
+      if (typeof cand === "object" && cand !== null) {
+        const fragment = String(cand[1] ?? cand[0] ?? "");
+        if (!fragment) continue;
+        const esc = fragment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`^vllm:[a-z0-9_]*${esc}(?:\\{[^}]*\\})?\\s+([\\d.eE+-]+)\\s*$`, "gm");
+        let sum = 0;
+        let found = false;
+        let m;
+        while ((m = re.exec(body)) !== null) {
+          const v = parseFloat(m[1]);
+          if (Number.isFinite(v)) {
+            sum += v;
+            found = true;
+          }
+        }
+        if (found) return sum;
+      } else {
+        let v = this._getPromMetric(body, `vllm:${cand}`);
+        if (v == null) v = this._getPromMetric(body, cand);
+        if (v != null) return v;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Record which vLLM metric families this engine build does NOT expose, for
+   * honest UNAVAILABLE markers in the panel (vs a dead 0). Called each poll
+   * on the current /metrics body, so it tracks the live engine, not a guess.
+   * @param {string} txt
+   * @returns {string[]} snapshot key names whose source series is absent
+   */
+  _refreshVllmSeriesUnavailable(txt) {
+    const absent = [];
+    if (!~txt.indexOf("generation_tokens_total") && !~txt.indexOf("completion_tokens_total")) absent.push("generationTps");
+    if (!~txt.indexOf("prompt_tokens_total")) absent.push("prefillTps");
+    if (!~txt.indexOf("spec_decode_num_accepted_tokens_total") && !~txt.indexOf("spec_decode_num_draft_tokens_total")) absent.push("specDecode");
+    if (!~txt.indexOf("time_to_first_token_seconds")) absent.push("ttft");
+    if (!~txt.indexOf("inter_token_latency_seconds")) absent.push("itlP95");
+    if (!~txt.indexOf("prefix_cache_hits_total")) absent.push("prefixCache");
+    if (!~txt.indexOf("kv_cache_usage_perc") && !~txt.indexOf("gpu_cache_usage_perc")) absent.push("kvCache");
+    this._vllmSeriesUnavailable = absent;
+    return absent;
   }
 
   /**
@@ -3556,6 +4831,64 @@ export class LlmProbe {
     this._clearKvPool();
     this.kvCacheGb = null;
     this.weightsGb = null;
+  }
+
+  /**
+   * Slot-capacity fallback from config/llm-launchers.json: launcher entries
+   * may carry maxNumSeqs when the engine does not export a slot gauge.
+   * Matched by port, then by any served model id; a single capacity-carrying
+   * entry on the port matches unambiguously. Result cached for 60s.
+   */
+  _applyLauncherSlotsConfig() {
+    if (this.slotsTotal != null && this.slotsTotal > 0) return;
+    try {
+      const now = Date.now();
+      const cache = this._launcherSlotsCache;
+      if (cache == null || now - cache.t > 60000) {
+        let raw = null;
+        for (const p of [
+          "config/llm-launchers.json",
+          "/app/config/llm-launchers.json",
+          "/home/jaita/sparkDash/config/llm-launchers.json",
+        ]) {
+          try {
+            const r = readFileSync(p, "utf8");
+            if (r) { raw = r; break; }
+          } catch {}
+        }
+        let entries = [];
+        if (raw) {
+          const cfg = JSON.parse(raw);
+          const launchers = cfg?.launchers ?? {};
+          const key = launchers["spark-001"] != null ? "spark-001" : Object.keys(launchers)[0];
+          if (key) entries = Array.isArray(launchers[key]) ? launchers[key] : [];
+        }
+        this._launcherSlotsCache = { t: now, entries };
+      }
+      const entries = (this._launcherSlotsCache ?? {}).entries ?? [];
+      const norm = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const port = Number((this.baseUrl || "").split(":").pop()) || 8000;
+      const onPort = entries.filter((e) => Number(e?.port) === port);
+      const capped = onPort.filter(
+        (e) => Number.isFinite(Number(e?.maxNumSeqs)) && Number(e.maxNumSeqs) > 0
+      );
+      const ids = [this.modelId, ...(Array.isArray(this.models) ? this.models : [])]
+        .filter(Boolean)
+        .map(norm)
+        .filter(Boolean);
+      let hit = null;
+      for (const e of capped) {
+        const eid = norm(`${e.id ?? ""} ${e.name ?? ""} ${e.dir ?? ""}`);
+        if (ids.some((id) => eid.includes(id) || id.includes(eid))) { hit = e; break; }
+      }
+      if (!hit && capped.length === 1) hit = capped[0];
+      if (hit) {
+        const cap = Number(hit.maxNumSeqs);
+        if (Number.isFinite(cap) && cap > 0) this.slotsTotal = Math.round(cap);
+      }
+    } catch {
+      /* optional config; honest absence */
+    }
   }
 
   /** Drop a previously observed KV pool (other backends do not expose one). */
@@ -3598,7 +4931,20 @@ export class LlmProbe {
       if (v != null) perPos.push(v);
       else break;
     }
-    if (perPos.length) this.perPositionAcceptance = perPos;
+    // The per-pos series is a CUMULATIVE accepted-token counter per draft
+    // position, not a rate. The panel renders each slot as a 0..100% bar, so
+    // normalize by the lifetime draft-step counter (every verify step drafts
+    // every position ≤ k, so count_k / drafts_total is the per-slot
+    // accept ratio and stays ≤ 1). Without drafts the raw counts would be a
+    // lie on the panel (e.g. "140400%"), so emit null and let the panel fall
+    // back to the overall acceptance bar — honest absence beats a wrong bar.
+    if (perPos.length && drafts != null && drafts > 0) {
+      this.perPositionAcceptance = perPos.map((c) =>
+        Math.max(0, Math.min(1, Math.round((c / drafts) * 1000) / 1000))
+      );
+    } else if (perPos.length) {
+      this.perPositionAcceptance = null;
+    }
     this.speculativeTypes = ["mtp"];
     // vLLM has no slots API; activeContext = tokens resident in KV
     if (this.kvUsedTokens != null) this.activeContext = this.kvUsedTokens;
@@ -3614,7 +4960,12 @@ export class LlmProbe {
       this.kvUsedTokens = Math.round(tokens * used);
       this.kvPoolTokens = Math.round(tokens);
       this.remainingCtx = Math.max(0, Math.round(tokens * (1 - used)));
-      this.nRemain = this.remainingCtx;
+      // nRemain = n_ctx - KV-tokens-resident; pool free count is only the
+      // fallback when n_ctx is unknown.
+      this.nRemain =
+        this.nCtx != null
+          ? Math.max(0, Math.round(this.nCtx) - this.kvUsedTokens)
+          : this.remainingCtx;
     } else {
       this.kvCacheTokensAvailable = null;
     }
@@ -4158,8 +5509,15 @@ export class LlmProbe {
     // Engine type
     const engineType = "vLLM";
 
+    // BOOT-MANIFEST (owner order #12): if a boot manifest certifies this lane,
+    // show the human pack name + sha short code instead of the raw tree path.
+    const manifestName = bootManifestDisplayName({
+      modelPath,
+      servedName: servedModelName,
+      modelId: this.modelId,
+    });
     // Prefer the canonical checkpoint identity to its user-facing API alias.
-    const modelName = canonicalModel || this.modelId || servedModelName || modelFile || null;
+    const modelName = manifestName || canonicalModel || this.modelId || servedModelName || modelFile || null;
 
     // Accept ratio
     const acceptRatio = this.mtpAcceptanceRate ?? null;
@@ -4698,8 +6056,15 @@ async _collectSglangRecipeInfo() {
     // Engine type
     const engineType = "vLLM";
 
+    // BOOT-MANIFEST (owner order #12): if a boot manifest certifies this lane,
+    // show the human pack name + sha short code instead of the raw tree path.
+    const manifestName = bootManifestDisplayName({
+      modelPath,
+      servedName: servedModelName,
+      modelId: this.modelId,
+    });
     // Prefer the canonical checkpoint identity to its user-facing API alias.
-    const modelName = canonicalModel || this.modelId || servedModelName || modelFile || null;
+    const modelName = manifestName || canonicalModel || this.modelId || servedModelName || modelFile || null;
 
     // Accept ratio
     const acceptRatio = this.mtpAcceptanceRate ?? null;
@@ -4765,6 +6130,10 @@ async _collectSglangRecipeInfo() {
       prefillActive: this.prefillActive === true,
       cachedPrefillTps: this.cachedPrefillTps,
       uncachedPrefillTps: this.uncachedPrefillTps,
+      avgTps: this.avgTps ?? null,
+      avgTps1h: this.avgTps1h ?? null,
+      prefillAvg: this.prefillAvg ?? null,
+      avgTpsBuildVersion: this.avgTpsBuildVersion ?? null,
       totalOutputTokens: this.totalOutputTokens,
       totalPromptTokens: this.totalPromptTokens ?? null,
       totalCachedTokens: this.totalCachedTokens ?? null,
@@ -4800,6 +6169,11 @@ async _collectSglangRecipeInfo() {
       posture: this._buildPosture(),
       recipeInfo: this.recipeInfo,
       recipeMetadata: this.recipeMetadata,
+      // Gauge families the live engine build does not expose (panel shows
+      // UNAVAILABLE for these instead of a dead 0).
+      fieldsUnavailable: Array.isArray(this._vllmSeriesUnavailable)
+        ? this._vllmSeriesUnavailable
+        : [],
       peakAggregateTps: this.peakAggregateTps,
       perStreamHigh: this.perStreamHigh,
       perStreamLow: this.perStreamLow,

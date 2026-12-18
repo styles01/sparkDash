@@ -148,7 +148,7 @@ test("vLLM idle: flat counters → 0 tok/s (not sticky gauge logic)", async () =
   assert.equal(snap.prefillTps, 0);
 });
 
-test("vLLM prefill uses TTFT histogram sum when it advances", () => {
+test("vLLM prefill burst: legacy TTFT-sum fallback when request_prefill_time is absent", () => {
   const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
   probe.lastTokenCounts = { input: 1000, output: 500 };
   probe.lastTtftSum = 10;
@@ -158,6 +158,124 @@ vllm:time_to_first_token_seconds_sum{engine="0"} 10.05
   probe._applyVllmMetrics(body, 2);
   assert.equal(probe.generationTps, 200); // (900-500)/2
   // Δprompt 200 / Δttft 0.05s = 4000 tok/s, not smeared 200/2=100
+  assert.equal(probe.prefillTps, 4000);
+});
+
+test("vLLM prefill burst denominator uses request_prefill_time (queue-wait in TTFT must NOT dilute)", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastTtftSum = 10;
+  probe.lastPrefillTimeSum = 50;
+  const body = `${VLLM_METRICS.replace("1000.0", "1200.0").replace("500.0", "900.0")}
+vllm:time_to_first_token_seconds_sum{engine="0"} 25.0
+vllm:request_prefill_time_seconds_sum{engine="0"} 50.4
+`;
+  probe._applyVllmMetrics(body, 2);
+  assert.equal(probe.generationTps, 200); // (900-500)/2
+  // Δttft 15s is dominated by queue wait (real burst: ~96% of TTFT); the
+  // prefill-only histogram advanced 0.4s. 200/0.4 = 500 tok/s — the old code
+  // divided by TTFT and read ~13 tok/s (~29x diluted).
+  assert.equal(probe.prefillTps, 500);
+});
+
+test("vLLM completion-landed burst: 131k tokens over recorded prefill time beats dtSec ceiling", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastTtftSum = 1.28;
+  probe.lastPrefillTimeSum = 0.74;
+  probe.lastTtftCount = 8;
+  probe.lastIterSum = 282;
+  // ONE completion window: promptΔ 131623, genΔ 4467, iterΔ 136090,
+  // prefill-timeΔ 79.62s, TTFTΔ 195.13 (queue wait included). computedIn/dtSec
+  // (2.5s) = 52k+ → old gate refused to render anything (gauge 0 forever).
+  // Honest rate: 131623/79.62 ≈ 1653 tok/s.
+  probe.lastTokenCounts.cached = 0;
+  const body = `${VLLM_METRICS.replace("1000.0", "132623.0").replace("500.0", "4967.0").replace("vllm:num_requests_running{engine=\"0\"} 2.0\n", "vllm:num_requests_running{engine=\"0\"} 1.0\n")}
+vllm:time_to_first_token_seconds_sum{engine="0"} 196.41
+vllm:time_to_first_token_seconds_count{engine="0"} 16.0
+vllm:request_prefill_time_seconds_sum{engine="0"} 80.36
+vllm:iteration_tokens_total_sum{engine="0"} 136372.0
+`;
+  probe._applyVllmMetrics(body, 2.5);
+  assert.ok(Math.abs(probe.prefillTps - 1653.17) < 2, "prefillTps " + probe.prefillTps);
+  assert.equal(probe.isPrefilling, true);
+  assert.equal(probe.prefillActive, true);
+});
+
+test("vLLM completion burst renders even when the running gauge already dropped to 0", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastPrefillTimeSum = 10;
+  probe.lastTtftSum = 20;
+  probe.lastTtftCount = 100;
+  const body = `${VLLM_METRICS.replace("1000.0", "7000.0").replace("500.0", "600.0").replace("vllm:num_requests_running{engine=\"0\"} 2.0\n", "vllm:num_requests_running{engine=\"0\"} 0.0\n").replace("vllm:num_requests_waiting{engine=\"0\"} 1.0\n", "")}
+vllm:request_prefill_time_seconds_sum{engine="0"} 10.6
+`;
+  probe._applyVllmMetrics(body, 2);
+  // computedIn 6000 / 0.6s (prefill-time delta = completion evidence)
+  assert.equal(probe.prefillTps, 10000);
+});
+
+test("vLLM chunked prefill interleaved with decode counts when surplus >= 64 (non-spec build)", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastIterSum = 2000;
+  // Δiter 2600, Δgen 800 → surplus 1800 (large chunked-prefill increment,
+  // decode-interleaved). No spec series in the snapshot → sub-64 rule only.
+  probe._applyVllmMetrics(
+    `${VLLM_METRICS.replace("500.0", "1300.0")}
+vllm:iteration_tokens_total_sum{engine="0"} 4600.0
+`,
+    2
+  );
+  assert.equal(probe.prefillTps, 900); // (2600-800)/2
+  assert.equal(probe.isPrefilling, true);
+  assert.equal(probe.prefillActive, true);
+});
+
+test("vLLM prefill badge clears in queue-only/decode-only windows", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastIterSum = 5000;
+  // iteration surplus fully explained by decode → no prefill compute
+  probe._applyVllmMetrics(
+    `${VLLM_METRICS.replace("500.0", "1200.0")}
+vllm:iteration_tokens_total_sum{engine="0"} 5700.0
+`,
+    2
+  );
+  assert.equal(probe.prefillTps, 0);
+  assert.equal(probe.isPrefilling, false);
+  assert.equal(probe.prefillActive, false);
+});
+
+test("vLLM decode-only spec-sized surplus stays noise (sub-64 + spec-configured)", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastIterSum = 2000;
+  // Δiter 480, Δgen 400 → surplus 80; spec series present → old <50% rule
+  probe._applyVllmMetrics(
+    `${VLLM_METRICS.replace("500.0", "900.0")}
+vllm:iteration_tokens_total_sum{engine="0"} 2480.0
+vllm:spec_decode_num_draft_tokens_total{engine="0"} 500.0
+`,
+    2
+  );
+  assert.equal(probe.generationTps, 200);
+  assert.equal(probe.prefillTps, 0);
+});
+
+test("vLLM burst with flat request_prefill_time falls back to TTFT sum", () => {
+  const probe = new LlmProbe({ lanIp: "10.0.0.1" }, 8000);
+  probe.lastTokenCounts = { input: 1000, output: 500 };
+  probe.lastTtftSum = 10;
+  probe.lastPrefillTimeSum = 50;
+  const body = `${VLLM_METRICS.replace("1000.0", "1200.0").replace("500.0", "900.0")}
+vllm:time_to_first_token_seconds_sum{engine="0"} 10.05
+vllm:request_prefill_time_seconds_sum{engine="0"} 50.0
+`;
+  probe._applyVllmMetrics(body, 2);
+  // prefill-only delta 0 → legacy TTFT delta 0.05s → 4000 tok/s
   assert.equal(probe.prefillTps, 4000);
 });
 

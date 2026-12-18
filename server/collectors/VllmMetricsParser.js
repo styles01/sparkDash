@@ -1,4 +1,13 @@
 /**
+ * DEAD CODE - NOT the live vLLM path (card t_c851887b, 2026-12-16).
+ * Imported by LlmProbe.js (lines 16/659: new VllmMetricsParser()) but its
+ * .parse() is NEVER called by any live code path; the live vLLM metrics
+ * parser is _applyVllmMetrics inside LlmProbe.js. Do not patch this file to
+ * change panel behavior - it does not touch the panel. It also has known
+ * internal first-poll bugs (moot while unused). Remove it together with the
+ * LlmProbe.js import lines 16/659 if you wire it up or delete it.
+ */
+/**
  * VllmMetricsParser — parses vLLM's Prometheus /metrics endpoint and tracks
  * deltas between poll cycles to produce per-interval telemetry.
  *
