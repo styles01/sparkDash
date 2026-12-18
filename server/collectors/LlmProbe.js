@@ -9,7 +9,6 @@ import { classifyHostScope } from "../validate.js";
 import { llmProbeHost } from "./llmHost.js";
 import { openSshLlmTunnel } from "./llmTunnel.js";
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { VllmMetricsParser } from "./VllmMetricsParser.js";
 import { applyThinkingFlags } from "./LlmStreaming.js";
 
 const FAIL_RESET_THRESHOLD = 3;
@@ -352,7 +351,6 @@ export class LlmProbe {
     this.engineUptimeSeconds = null;
     this.reasoningEffort = null;
     this.reasoningEffortTs = null;
-    this._vllmMetricsParser = new VllmMetricsParser();
 
     /** Previous TensorFold /metrics `generation_tokens_total + generation_tokens_running`. */
     this._tensorfoldPromProduced = null;

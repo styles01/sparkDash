@@ -1,4 +1,14 @@
 /**
+ * RECIPE LAW (retired vestige, adopt decision 2026-12-17): the
+ * VllmMetricsParser instantiation has been removed from LlmProbe.js —
+ * nothing calls this parser; upstream 2.91's native readers own the vLLM
+ * path (_applyVllmMetrics + _applyVllmKvPool). The file stays in-repo per
+ * RECIPE LAW as a working recipe for a delta-tracking vLLM metrics parser
+ * (per-interval TTFT/ITL/E2E histograms, spec-decode, prefix-cache rates):
+ * study it before building any new vLLM /metrics reader, and re-instantiate
+ * from LlmProbe.js only behind a real call site wired to its .parse().
+ */
+/**
  * DEAD CODE - NOT the live vLLM path (card t_c851887b, 2026-12-16).
  * Imported by LlmProbe.js (lines 16/659: new VllmMetricsParser()) but its
  * .parse() is NEVER called by any live code path; the live vLLM metrics
