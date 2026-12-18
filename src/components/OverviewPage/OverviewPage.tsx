@@ -11,7 +11,6 @@ import { FleetTokenTotals } from "./FleetTokenTotals";
 import { InferenceTrafficCard } from "./InferenceTrafficCard";
 import { FleetKpis, type KpiVisibility } from "./FleetKpis";
 import { FleetLlmKpis } from "./FleetLlmKpis";
-import { FleetKpis } from "./FleetKpis";
 import { ACTIVITY_ID, ENERGY_ID, TOKENS_ID } from "../../constants";
 import { SparkCard } from "./SparkCard";
 import { ActivityFeed } from "./ActivityFeed";
@@ -368,9 +367,8 @@ export function OverviewPage({
           })}
         </div>
         <FleetKpis sparks={sparks} snapshotKey={sparks} show={kpis} />
-        {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
-        <FleetKpis sparks={visibleSparks} snapshotKey={sparks} />
         <FleetLlmKpis sparks={sparks} />
+        {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
         <div className="ov-side">
           {showInferenceActivity ? <InferenceTrafficCard /> : null}
           {showFleetEnergy ? <FleetEnergyCard nodeCount={energySparks(sparks).length} nodeNames={Object.fromEntries(energySparks(sparks).map((s) => [s.id, s.name]))} onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined} /> : null}

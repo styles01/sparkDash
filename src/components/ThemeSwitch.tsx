@@ -1,6 +1,5 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { SunIcon, SunDimIcon, MoonIcon, MoonStarIcon } from "./ui/icons";
 import { SunIcon, SunDimIcon, MoonIcon, MoonStarIcon, ZapIcon } from "./ui/icons";
 
 type Theme = "white" | "light" | "dark" | "oled" | "synthwave";
