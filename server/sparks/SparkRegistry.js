@@ -711,12 +711,15 @@ export class SparkRegistry {
         ? this._normalizeWorkerHeadId(config.workerHeadId, config.id)
         : null,
       /**
-       * Standalone: probe/show local LLM (default true).
-       * Head always on; worker always off.
+       * Standalone: probe/show local LLM (default true). Head always on.
+       * Worker off by default, but honoring an explicit `llmMonitoring: true`
+       * opt-in (e.g. a worker Spark whose own serving container must be
+       * probed, like the spark2 bolt lane). (carried live mod, flip-adopted
+       * 2026-12-17 from the pre-adopt runtime)
        */
       llmMonitoring:
         role === "worker"
-          ? false
+          ? config.llmMonitoring === true
           : role === "head"
             ? true
             // A NAS is a read-only monitor by default; probing an LLM API on it is opt-in.

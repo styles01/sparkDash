@@ -11,6 +11,7 @@ import { ComfyProbe } from "../collectors/ComfyProbe.js";
 import { HermesProbe } from "../collectors/HermesProbe.js";
 import { TailscaleProbe } from "../collectors/TailscaleProbe.js";
 import { AtticProbe } from "../collectors/AtticProbe.js";
+import { applyEstateMode } from "./EstateMode.js";
 import { NasProbe } from "../collectors/NasProbe.js";
 import { llmDaily } from "../collectors/LlmDaily.js";
 import { HealthEvaluator } from "../health/HealthEvaluator.js";
@@ -468,7 +469,7 @@ export class SparkMonitor {
    */
   _llmMonitoringEnabled(spark = this.spark) {
     const role = spark?.role || (spark?.workerNode ? "worker" : "standalone");
-    if (role === "worker") return false;
+    if (role === "worker") return spark?.llmMonitoring === true;
     if (role === "head") return true;
     return spark?.llmMonitoring !== false;
   }
@@ -834,7 +835,7 @@ export class SparkMonitor {
     const comfyOn = this._comfyMonitoringEnabled();
     const tailscaleOn = this._tailscaleMonitoringEnabled();
     const atticOn = this._atticMonitoringEnabled();
-    return {
+    const snap = {
       id: this.spark.id,
       name: this.spark.name,
       kind: this.spark.kind || "spark",
@@ -894,6 +895,10 @@ export class SparkMonitor {
         nas: this.spark.kind === "nas" ? this._metrics.nas : null,
       },
     };
+    // Estate role truth published by the estate scripts (sparkDash config
+    // estate-mode.json, server-side merge; the prebuilt dist consumes the
+    // workerLabel/derived header path unchanged — no UI rebuild).
+    return applyEstateMode(snap);
   }
 
   // ─── Uptime helper ─────────────────────────────────────────

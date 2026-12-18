@@ -10,6 +10,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { SparkRegistry } from "./sparks/SparkRegistry.js";
+import { readEstateMode, applyEstateMode } from "./sparks/EstateMode.js";
 import { resolveFrontendDir, FRONTEND_MISSING_MESSAGE } from "./frontendDir.js";
 import { SparkMonitor } from "./sparks/SparkMonitor.js";
 import { LlmProbe } from "./collectors/LlmProbe.js";
@@ -682,7 +683,11 @@ registerAlertRoutes(app, alertsRuntime);
 
 // Never return SSH passwords in any response
 app.get("/api/sparks", (_req, res) => {
-  res.json({ sparks: registry.publicSparks });
+  // Merge the estate role truth (config/estate-mode.json, published by the estate
+  // scripts) into each spark payload — server-side only; the prebuilt dist's card
+  // header consumes the workerLabel/derived path it already renders.
+  const estate = readEstateMode();
+  res.json({ sparks: registry.publicSparks.map((spark) => applyEstateMode(spark, estate)) });
 });
 
 // Ephemeral connectivity test — does not persist or start a monitor
