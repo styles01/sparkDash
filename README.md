@@ -28,6 +28,33 @@ A **NAS** (Synology DSM, UGOS Pro, or any Linux box without a GPU) can be added 
 
 <img src="./.github/screenshot.png" alt="sparkDash Overview page with multiple DGX Spark units, GPU metrics, and LLM status">
 
+## Estate deployment notes (styles01 production fork)
+
+sparkDash runs here as the dashboard of a two-node DGX Spark serving estate (recipes and launchers in
+[`styles01/sparkrun-recipes`](https://github.com/styles01/sparkrun-recipes)). This fork follows upstream `main`
+(the 2.91.0 adoption is upstream verbatim) and carries an estate layer on top of it:
+
+- **LLM telemetry, v6 semantics.** The vLLM probe reports prefill/compute progress live while a request is still
+  in flight (burst rate on its own denominator; cached vs uncached split from the engine's cache counters), fills
+  remaining-context / KV-availability where upstream leaves null, and shows the canonical pack label from the boot
+  manifest plus the engine build version on the panel header.
+- **/live page** (sidebar → **Live**, at `/live`): per-request inference attribution — who asked what, when, and the
+  engine's own log lines — served by `server/llmLogTap.js` (`GET /api/llm/requests`, `WS /ws/llm`, data recorded by an
+  opt-in front gateway the dashboard only reads).
+- **Dual WebSocket routing.** Both live surfaces — the metrics `/ws` stream and the llm tap — run `noServer: true` +
+  explicit path routers on the one HTTP server, so no path-scoped ws server can 400-abort another surface's upgrade
+  (the "Live telemetry is disconnected" failure class).
+- **Estate roles.** A flip script publishes `config/estate-mode.json`; `EstateMode` merges it into card payloads and
+  unit header labels server-side. A display-only runtime override derived from actual serving state prevents a stale
+  `worker` registry entry from masking a node that is genuinely serving its own engine.
+- **GPU trap-124 health rule.** On GB10 the low-power finding also fires when the SM clock stays pinned at or below
+  ~1.1 GHz under real utilisation with no active throttle reason (an applications-clock lock does not recover that
+  state; only full AC power removal did).
+- **Deployment shape.** The image stores the built frontend twice (`dist/` bind + `dist-baked/`) and serves the newer
+  `index.html` per request, so a host `npm run build` takes over without a restart and an older host build cannot
+  shadow a newer image. Restart the container with `docker compose up -d`, never a bare `docker restart` — the NVIDIA
+  device mounts only refresh on a compose re-create.
+
 ### LLM Prompt Showcase
 
 <a href="./.github/llm-showcase.mp4">
@@ -42,6 +69,7 @@ A **NAS** (Synology DSM, UGOS Pro, or any Linux box without a GPU) can be added 
 
 - [Latest version changelog](#latest-version-changelog)
 - [Features](#features)
+- [Estate deployment notes (styles01 production fork)](#estate-deployment-notes-styles01-production-fork)
 - [LLM server presets & backend auto-detection](#llm-server-presets--backend-auto-detection)
 - [ComfyUI monitoring](#comfyui-monitoring)
 - [Hermes Agent monitoring](#hermes-agent-monitoring)
