@@ -4836,12 +4836,20 @@ export class LlmProbe {
 
     this._applyVllmKvPool(txt);
     this._applyVllmSpec(txt);
-    if (this.kvUsedTokens != null && this.kvPoolTokens != null && this.kvCacheUsage == null) {
-      this.kvCacheTokensAvailable = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
+    // ESTATE FILL (upstream-complementary, adopt decision 2026-12-17): the
+    // nCtx-derived context derivation fills ONLY the fields upstream 2.91 left
+    // null this cycle. _applyVllmKvPool above (upstream's native reader) owns
+    // kvCacheTokensAvailable whenever the usage gauge + pool size exist — a
+    // value it set is never overridden here. remainingCtx / nRemain are estate
+    // fields upstream never writes: refresh each cycle from the live pool
+    // math. nRemain = n_ctx - KV-tokens-resident; the pool FREE count is only
+    // a fallback when n_ctx is unknown (different denominators: context
+    // window vs KV-cache pool).
+    if (this.kvUsedTokens != null && this.kvPoolTokens != null) {
+      if (this.kvCacheTokensAvailable == null) {
+        this.kvCacheTokensAvailable = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
+      }
       this.remainingCtx = Math.max(0, this.kvPoolTokens - this.kvUsedTokens);
-      // nRemain = n_ctx - KV-tokens-resident. The pool FREE count is only a
-      // fallback when n_ctx is unknown (different denominators: context
-      // window vs KV-cache pool).
       this.nRemain =
         this.nCtx != null
           ? Math.max(0, Math.round(this.nCtx) - Math.round(this.kvUsedTokens))
